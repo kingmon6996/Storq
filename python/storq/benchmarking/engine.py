@@ -1,10 +1,8 @@
 import asyncio
-import random
+import inspect
 import time
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
-from pathlib import Path
-from typing import Callable
 
 from .config import BenchmarkConfig
 from .environment import environment_fingerprint
@@ -27,14 +25,19 @@ class Benchmark:
 
 
 class BenchmarkEngine:
-    async def run(self, config: BenchmarkConfig, operation: Callable[[], Awaitable | object] | None = None) -> BenchmarkResult:
+    async def run(
+        self,
+        config: BenchmarkConfig | dict,
+        operation: Callable[[], Awaitable | object] | None = None,
+    ) -> BenchmarkResult:
         if isinstance(config, dict):
             config = BenchmarkConfig(**config)
         config.validate()
         if operation is None:
             raise ValueError("a benchmark operation callable is required; workloads must execute real operations")
+        if not callable(operation):
+            raise TypeError("benchmark operation must be callable")
         started = datetime.now(timezone.utc)
-        random.Random(config.seed)
         result = BenchmarkResult(
             name=config.name, profile=config.profile, database=config.database, seed=config.seed,
             start_time=started, warmup_iterations=config.warmup,
@@ -48,40 +51,54 @@ class BenchmarkEngine:
         )
 
         async def execute_once(measurement: BenchmarkMeasurement):
-            if operation is None:
-                await asyncio.sleep(0)
-                return
-            returned = operation()
+            is_async = inspect.iscoroutinefunction(operation) or inspect.iscoroutinefunction(
+                getattr(operation, "__call__", None)
+            )
+            if is_async:
+                returned = operation()
+            else:
+                returned = await asyncio.to_thread(operation)
             if asyncio.iscoroutine(returned) or isinstance(returned, Awaitable):
                 await returned
 
         for _ in range(config.warmup):
-            await asyncio.wait_for(execute_once(BenchmarkMeasurement()), config.timeout)
+            try:
+                await asyncio.wait_for(execute_once(BenchmarkMeasurement()), config.timeout)
+            except Exception as error:
+                result.errors.append(f"warmup {type(error).__name__}: {error}")
 
         for _ in range(config.iterations):
-            measurement = BenchmarkMeasurement(operation_count=config.operation_count)
+            measurement = BenchmarkMeasurement()
             monotonic_start = time.perf_counter_ns()
-            successful = 0
-            latencies = []
-            try:
-                for _ in range(config.operation_count):
+            errors = []
+
+            async def worker(operation_count: int) -> None:
+                for _ in range(operation_count):
                     before = time.perf_counter_ns()
                     try:
                         await asyncio.wait_for(execute_once(measurement), config.timeout)
-                        successful += 1
+                        measurement.successful_operations += 1
                     except Exception as error:
-                        measurement.error = f"{type(error).__name__}: {error}"
-                        result.errors.append(measurement.error)
+                        message = f"{type(error).__name__}: {error}"
+                        errors.append(message)
                     finally:
-                        latencies.append(time.perf_counter_ns() - before)
-            except Exception as error:
-                measurement.error = f"{type(error).__name__}: {error}"
-                result.errors.append(measurement.error)
+                        measurement.operation_latencies_ns.append(time.perf_counter_ns() - before)
+
+            worker_count = min(config.concurrency, config.operation_count)
+            operations_per_worker, extra_operations = divmod(config.operation_count, worker_count)
+            workers = [
+                worker(operations_per_worker + (index < extra_operations))
+                for index in range(worker_count)
+            ]
+            await asyncio.gather(*workers)
+
             elapsed = (time.perf_counter_ns() - monotonic_start) / 1e9
             measurement.elapsed_seconds = elapsed
-            measurement.operation_latencies_ns = latencies
-            measurement.successful_operations = successful
-            measurement.failed_operations = len(latencies) - successful
+            measurement.operation_count = len(measurement.operation_latencies_ns)
+            measurement.failed_operations = len(errors)
+            if errors:
+                measurement.error = errors[0]
+                result.errors.extend(errors)
             result.measurements.append(measurement)
 
         elapsed_values = [item.elapsed_seconds for item in result.measurements]

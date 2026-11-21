@@ -1,5 +1,6 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
+#include <pybind11/stl/filesystem.h>
 
 #include <storq/storq.hpp>
 
@@ -8,6 +9,11 @@ namespace py = pybind11;
 
 void bind_inspection(module_& module) {
     using namespace storq;
+
+    py::enum_<DatabaseFormat>(module, "DatabaseFormat")
+        .value("Unknown", DatabaseFormat::Unknown)
+        .value("SQLite", DatabaseFormat::SQLite)
+        .value("Storq", DatabaseFormat::Storq);
 
     py::class_<FormatInspectionResult>(module, "FormatInspectionResult")
         .def_readonly("format", &FormatInspectionResult::format)
@@ -22,9 +28,16 @@ void bind_inspection(module_& module) {
         auto initialized = runtime.initialize();
         if (!initialized) throw StorqException(initialized.error());
         FormatInspector inspector(runtime);
+        auto inspector_initialized = inspector.initialize();
+        if (!inspector_initialized) {
+            static_cast<void>(runtime.shutdown());
+            throw StorqException(inspector_initialized.error());
+        }
         auto result = inspector.inspect(path);
+        auto inspector_shutdown = inspector.shutdown();
         static_cast<void>(runtime.shutdown());
         if (!result) throw StorqException(result.error());
+        if (!inspector_shutdown) throw StorqException(inspector_shutdown.error());
         return result.value();
     });
 
@@ -37,8 +50,8 @@ void bind_inspection(module_& module) {
         })
         .def_property_readonly("page_size", [](const StorqFormatMetadata& metadata) { return metadata.header.page_size; })
         .def_property_readonly("page_count", [](const StorqFormatMetadata& metadata) { return metadata.header.page_count; })
-        .def_property_readonly("physical_file_size", &StorqFormatMetadata::physical_file_size)
-        .def_property_readonly("metadata_generation", &StorqFormatMetadata::metadata_generation);
+        .def_readonly("physical_file_size", &StorqFormatMetadata::physical_file_size)
+        .def_readonly("metadata_generation", &StorqFormatMetadata::metadata_generation);
 
     module.def("supported_storq_page_sizes", []() {
         return std::vector<std::uint32_t>{4096, 8192, 16384, 32768, 65536};

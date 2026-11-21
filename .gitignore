@@ -2,6 +2,7 @@
 /build/
 /build-*/
 /cmake-build-*/
+CMakeUserPresets.json
 CMakeFiles/
 CMakeCache.txt
 cmake_install.cmake
@@ -9,6 +10,9 @@ CTestTestfile.cmake
 Testing/
 install_manifest.txt
 compile_commands.json
+_skbuild/
+skbuild/
+.ninja/
 
 # Compiled artifacts
 *.o
@@ -25,27 +29,57 @@ compile_commands.json
 *.exp
 *.pch
 *.gch
+*.pyc
+*.pyo
+*.pyd
 
 # Runtime and test output
 *.log
 *.gcda
 *.gcno
+/.coverage
+/coverage.xml
+/htmlcov/
+/.tox/
+/.nox/
+/.hypothesis/
 
 # IDE and operating system files
 .vs/
 .idea/
+.vscode/
 *.suo
 *.user
+*.code-workspace
 .DS_Store
 Thumbs.db
+Desktop.ini
 
-# Python SDK and tooling artifacts (for future modules)
+# Python SDK and tooling artifacts
 __pycache__/
+**/__pycache__/
 *.py[cod]
 .venv/
 venv/
+env/
+.env/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 dist/
+wheelhouse/
+wheel-test/
+/.wheel-test/
+*.whl
+*.egg
 *.egg-info/
+pip-wheel-metadata/
+
+# Python test and SQLite runtime files
+.coverage.*
+.python-version
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite-journal
+*.storq-backups/

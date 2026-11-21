@@ -43,6 +43,24 @@ void bind_workload(module_& module) {
         .def_readonly("expects_commit", &WorkloadTransaction::expects_commit)
         .def_readonly("commit_synchronized", &WorkloadTransaction::commit_synchronized);
 
+    py::enum_<ExpectedTransactionState>(module, "ExpectedTransactionState")
+        .value("Began", ExpectedTransactionState::Began)
+        .value("Committed", ExpectedTransactionState::Committed)
+        .value("RolledBack", ExpectedTransactionState::RolledBack)
+        .value("Incomplete", ExpectedTransactionState::Incomplete)
+        .value("Unknown", ExpectedTransactionState::Unknown);
+
+    py::class_<ExpectedTransaction>(module, "ExpectedTransaction")
+        .def_readonly("transaction_id", &ExpectedTransaction::transaction_id)
+        .def_readonly("expected_state", &ExpectedTransaction::expected_state)
+        .def_readonly("begin_sequence", &ExpectedTransaction::begin_sequence)
+        .def_readonly("commit_sequence", &ExpectedTransaction::commit_sequence)
+        .def_readonly("affected_entities", &ExpectedTransaction::affected_entities)
+        .def_readonly("commit_was_synchronized", &ExpectedTransaction::commit_was_synchronized)
+        .def_readonly("durability_expected", &ExpectedTransaction::durability_expected)
+        .def_readonly("expected_values", &ExpectedTransaction::expected_values)
+        .def_readonly("metadata", &ExpectedTransaction::metadata);
+
     py::class_<TransactionGenerator>(module, "TransactionGenerator")
         .def(py::init<const WorkloadConfig&>())
         .def("generate", [](TransactionGenerator& generator) {

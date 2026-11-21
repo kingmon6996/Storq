@@ -1,0 +1,108 @@
+# Managed SQLite Contract (Phase 1)
+
+This document records the design decisions for Phase 1 of the
+[managed SQLite and recovery roadmap](../phase.md). It defines a target
+contract. Phase 2 now implements the initial `open_database()` connection
+surface. Phase 3 now implements generation-based online backups and verified
+backup listing. Automatic recovery and candidate promotion remain future
+phases.
+
+## Scope and compatibility
+
+- The initial managed adapter targets local, file-backed SQLite databases.
+  In-memory databases, remote filesystems, and URI/shared-cache connection
+  modes are out of scope for the first release.
+- The target minimum SQLite version is 3.35.0. A release must test the actual
+  SQLite library linked by the native extension; the Python interpreter's
+  separately bundled SQLite version does not establish native compatibility.
+- The first managed release supports rollback-journal mode and WAL mode for
+  persistent databases. It must detect and report the active mode rather than
+  silently changing an existing database's journal mode. `OFF` and `MEMORY`
+  journal modes are unsupported for protected operation and consistent
+  backups.
+- Opening an existing database must not silently create a new file. Database
+  creation, if offered, is an explicit operation.
+
+## Connection and transaction behavior
+
+- Applications receive protection only for reads/writes performed through a
+  Storq-managed connection. Direct SQLite connections, other processes, and
+  external file changes bypass Storq's write checks and activity tracking.
+- A connection is owned by one process and one calling thread at a time; it
+  is not safe to share a live connection across threads or fork it into a
+  child process. Separate connections may coordinate through SQLite's locking
+  and transaction behavior.
+- SQL values use bound parameters; callers must not interpolate untrusted
+  values into SQL strings.
+- Writes execute in explicit SQLite transactions. A transaction context
+  commits on normal exit and attempts rollback when the body raises. Commit,
+  rollback, and close errors are surfaced. Storq does not silently retry
+  writes, because retrying a non-idempotent operation can duplicate effects.
+- If SQLite reports an I/O or corruption error that makes the transaction
+  outcome uncertain, Storq reports that uncertainty and blocks further
+  managed writes on that connection until it is closed and the database is
+  re-inspected. It does not claim that rollback succeeded unless SQLite
+  confirms it.
+- SQLite constraints and transaction semantics remain authoritative for
+  database consistency. Optional application invariants may be evaluated at
+  commit, but cannot replace constraints or verify arbitrary application
+  semantics automatically.
+
+## Health checks and write protection
+
+- A successful commit means SQLite reported that transaction committed; it
+  does not prove that the file is immune to later corruption or physical
+  storage failure.
+- Do not run full `PRAGMA integrity_check` after each commit. It may scan the
+  whole database and impose substantial overhead.
+- Expose a lightweight health check (`PRAGMA quick_check`) on demand or on a
+  configured schedule. Offer full `integrity_check` as an explicit deeper
+  validation. Both return their findings and whether the check completed.
+- When a health check reports corruption or an unrecoverable SQLite error,
+  mark the managed connection unhealthy, reject new writes on it, and
+  preserve the diagnostic result. Reopening or restoring requires a separate
+  explicit action; a passing check must not automatically clear prior
+  corruption evidence.
+
+## Backup policy
+
+- Backups are explicit or scheduled only when the caller configures a backup
+  policy. No backup is made on every commit by default.
+- Use SQLite's online backup API (or a separately validated SQLite-supported
+  equivalent) so the backup is consistent while the source is active,
+  including WAL mode. A raw copy of only the live main database file is not a
+  supported backup method.
+- Write each backup to a new generation. Verify it by reopening read-only and
+  running at least `quick_check`; make full integrity verification
+  configurable. A failed or interrupted backup is not marked verified and
+  cannot replace an older recovery point.
+- Keep multiple generations by default (target retention: seven verified
+  generations, configurable). Retention must never delete the last verified
+  recovery point before a replacement has completed and passed verification.
+- Record a manifest with database identity, generation ID, timestamp,
+  SQLite/Storq versions, source/backup sizes, backup method, and verification
+  result. Backup storage location, permissions, and retention of potentially
+  sensitive data are caller-visible configuration.
+
+## Recovery and promotion boundary
+
+- The first recovery release restores a verified backup into a new candidate
+  path. It does not overwrite the damaged source and does not promise salvage
+  of unrecoverable pages. Salvage is a later, separately scoped capability
+  for explicitly supported corruption cases.
+- Report the selected backup generation, its timestamp/recovery point, and
+  the elapsed interval since that point as the potential data-loss window.
+  Storq cannot guarantee that all transactions since a backup are recoverable.
+- Validate the candidate read-only before use. `inconclusive`, failed checks,
+  or omitted data block automatic promotion.
+- Promotion is an explicit caller/application operation after verification.
+  It must account for open connections and WAL/SHM sidecars and retain a
+  rollback path. Storq does not silently switch or replace the source.
+
+## Phase 1 decision summary
+
+The initial target is a thread/process-owned, file-backed SQLite connection
+with explicit transactions, bound parameters, rollback and WAL journal-mode
+support, opt-in/scheduled generation-based backups, and no per-commit full
+integrity scan. Recovery begins with verified-backup restore to a separate
+candidate; salvage and promotion remain explicit, later phases.

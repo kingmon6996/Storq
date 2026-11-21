@@ -15,6 +15,11 @@ DatabaseEngine = getattr(_native, "DatabaseEngine", None)
 AdapterState = getattr(_native, "AdapterState", None)
 AdapterConfig = getattr(_native, "AdapterConfig", None)
 DatabaseConnectionConfig = getattr(_native, "DatabaseConnectionConfig", None)
+SQLiteConnection = getattr(_native, "SQLiteConnection", None)
+SQLiteTransaction = getattr(_native, "SQLiteTransaction", None)
+SnapshotRequest = getattr(_native, "SnapshotRequest", None)
+SnapshotMetadata = getattr(_native, "SnapshotMetadata", None)
+SQLiteSnapshot = getattr(_native, "SQLiteSnapshot", None)
 WorkloadConfig = getattr(_native, "WorkloadConfig", None)
 TransactionGenerator = getattr(_native, "TransactionGenerator", None)
 TransactionOracle = getattr(_native, "TransactionOracle", None)
@@ -28,6 +33,8 @@ RecordID = getattr(_native, "RecordID", None)
 RecordManager = getattr(_native, "RecordManager", None)
 HashIndex = getattr(_native, "HashIndex", None)
 NativeWAL = getattr(_native, "NativeWAL", None)
+
+from .managed import ManagedSQLiteDatabase, open_database
 
 # Workflow orchestration API
 from . import workflows
@@ -63,6 +70,9 @@ __all__ = [
     "Runtime", "RuntimeState", "SQLiteAdapter", "SQLiteInspector",
     "DatabaseEngine", "AdapterState", "AdapterConfig",
     "DatabaseConnectionConfig", "WorkloadConfig", "TransactionGenerator",
+    "SQLiteConnection", "SQLiteTransaction", "ManagedSQLiteDatabase",
+    "SnapshotRequest", "SnapshotMetadata", "SQLiteSnapshot",
+    "open_database",
     "TransactionOracle", "KeyDistribution", "SchedulingPolicy",
     "inspect_format",
     "supported_storq_page_sizes", "create_storq_database", "inspect_storq_database",

@@ -1,5 +1,6 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
+#include <pybind11/stl/filesystem.h>
 
 #include <storq/index/hash_index.hpp>
 #include <storq/index/index_key.hpp>

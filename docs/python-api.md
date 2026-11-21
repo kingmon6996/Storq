@@ -1,0 +1,344 @@
+# Python API Reference
+
+After installing the package with pip, import it as `import storq`. Native
+APIs require the compiled `storq._native` extension. Several workflow steps
+are placeholders and must not be mistaken for implemented functionality.
+
+## Native extension: `storq._native`
+
+The names below describe the APIs available to Python users.
+
+### Runtime and core
+
+| Name | Use and callable surface |
+|---|---|
+| `Runtime()` | Create a Storq runtime. `initialize()`, `shutdown()`, read-only `state`, context-manager entry/exit. `initialize()` starts it; `shutdown()` stops modules. |
+| `RuntimeState` | `Uninitialized`, `Initializing`, `Running`, `ShuttingDown`, `Stopped`, `Failed`. Values report lifecycle only. |
+| `StorqNativeError` | Exception registered by the native module for `StorqException` failures. Catch it around native operations. |
+| `VersionInfo` | Read-only `major`, `minor`, `patch`, and `string`. The class is registered by the extension, but no current Python binding function returns it. |
+
+The root `storq` module re-exports `Runtime` and `RuntimeState` when native
+loading succeeds, but it does not re-export `StorqNativeError`; access it as
+`storq._native.StorqNativeError`.
+
+### SQLite adapter and inspection
+
+| Name | Use and methods |
+|---|---|
+| `DatabaseEngine` | Enum values `SQLite`, `Unknown`. Other engine values are not available in Python. |
+| `AdapterState` | Lifecycle enum: `Uninitialized`, `Initializing`, `Ready`, `Connected`, `Failed`, `ShuttingDown`, `Stopped`. |
+| `AdapterConfig()` | Mutable `database_path` and `settings`; pass to `SQLiteAdapter.initialize(config)`. |
+| `DatabaseConnectionConfig()` | Mutable `database_path`, `read_only`, and `timeout`; currently defined in the binding but there is no Python `connect()` method binding. |
+| `SQLiteAdapter()` | `initialize(config)`, `shutdown()`, `can_open(path)`, and read-only `engine`, `name`, `version`, `state`. It identifies valid SQLite files; Python cannot create connections through this class yet. |
+| `SQLiteInspector()` | `inspect(path)` returns database metadata via the bound inspector implementation. |
+| `inspect_format(path)` | Convenience function returning `FormatInspectionResult` with format, file size, page size/count, and header/structure validity. |
+| `FormatInspectionResult` | Read-only `format`, `file_size`, `page_size`, `page_count`, `header_valid`, and `structure_valid`. |
+
+The Python `inspect_format` binding creates and tears down its own runtime.
+Use it for basic file inspection. Detailed reports, parser registration, and
+page analysis are not available through this Python API.
+
+### Native Storq format and records
+
+| Name | Use and methods |
+|---|---|
+| `supported_storq_page_sizes()` | Return the supported page-size list. Current values are 4096, 8192, 16384, 32768, and 65536. |
+| `create_storq_database(path, page_size)` | Create an experimental Storq-format file. It fails on invalid sizes or file errors. |
+| `inspect_storq_database(path)` | Open read-only and validate the Storq header and metadata page. |
+| `StorqFormatMetadata` | Read-only UUID string, version major/minor/string, page size/count, physical file size, and metadata generation. |
+| `RecordID` | Read-only `page_id`, `slot_id`, `generation`; supports `str()`, equality, and hashing. Its string representation can be passed back to record methods. |
+| `RecordManager(path)` | `open()`, `close()`, `insert(dict) -> str`, `read(record_id_string) -> dict`, `update(record_id_string, dict)`, `delete(record_id_string)`, and `exists(record_id_string)`. Call `open()` before record methods and `close()` when finished. |
+
+Record identifiers are generation-aware. Invalid, stale, deleted, or malformed
+IDs produce errors instead of resolving as another record.
+
+### Workload generation and independent oracle
+
+| Name | Use and methods |
+|---|---|
+| `KeyDistribution` | `Uniform`, `Sequential`, `Hot`, `Zipf`; choose key-generation distribution in `WorkloadConfig`. |
+| `SchedulingPolicy` | `Sequential`, `DeterministicConcurrent`, `Concurrent`; choose scheduling behavior for generated workloads. |
+| `WorkloadConfig()` | Mutable `random_seed`, `operation_count`, `transaction_count`, `concurrency_level`, `deterministic_execution`, `key_distribution`, `scheduling_policy`, and `profile_name`. |
+| `TransactionGenerator(config)` | `generate()` returns a list of generated transaction descriptions; it does not itself execute SQL. |
+| `WorkloadOperation` | Read-only `operation_id`, `transaction_id`, `target_key`, `sequence_number`. |
+| `WorkloadTransaction` | Read-only `transaction_id`, `operations`, `expects_commit`, `commit_synchronized`. |
+| `TransactionOracle()` | `register_transaction(transaction)`, `record_commit(id, synchronized)`, `record_rollback(id)`, and read-only `history`. Stores expected outcomes independently of a database. |
+| `ExpectedTransaction` | Read-only oracle-history entry, including `transaction_id`, `expected_state`, synchronization/durability flags, and expected values. Its state is an `ExpectedTransactionState` enum in `storq._native`. |
+
+Use generated workloads as inputs for a caller-controlled harness. The Python
+binding does not currently expose a direct “execute this workload against
+SQLite, inject a fault, crash, and verify recovery” workflow.
+
+### Index and native WAL bindings
+
+| Name | Use and methods |
+|---|---|
+| `HashIndex(name, path)` | Experimental hash-index wrapper. Python currently provides `load()` and `save()` only; inserting, finding, and deleting entries are not available through this API. |
+| `NativeWAL(database_path)` | Experimental Storq WAL wrapper. Python binds `open()`, `sync()`, and read-only `last_lsn`. Append and read records are not exposed in Python. |
+
+These are Storq-native data structures, not SQLite WAL parsing functions.
+SQLite WAL analysis is not currently available through the Python SDK.
+
+## Examples for the available native APIs
+
+The snippets below use the compiled extension. Each file created or modified
+by the examples should be disposable; Storq-format record changes are not
+transactional.
+
+### Runtime and SQLite adapter
+
+`Runtime` can be used as a context manager to initialize and shut down the
+native runtime. The adapter can identify a SQLite file; the Python binding
+does not provide an adapter connection method. `SQLiteInspector.inspect()`
+returns metadata without exposing a Python database connection.
+
+```python
+import sqlite3
+from contextlib import closing
+import storq
+
+with storq.Runtime() as runtime:
+    print("Runtime state:", runtime.state)
+
+database = "example.sqlite"
+with closing(sqlite3.connect(database)) as connection:
+    connection.execute("CREATE TABLE sample (id INTEGER PRIMARY KEY)")
+
+config = storq.AdapterConfig()
+config.database_path = database
+
+adapter = storq.SQLiteAdapter()
+adapter.initialize(config)
+try:
+    print(adapter.engine, adapter.name, adapter.state)
+    print("Can open:", adapter.can_open(database))
+finally:
+    adapter.shutdown()
+
+metadata = storq.SQLiteInspector().inspect(database)
+print(metadata.engine, metadata.file_size, metadata.page_size, metadata.page_count)
+```
+
+`AdapterConfig.settings` is available for adapter settings; `DatabaseConnectionConfig`
+is currently a data container only, because no Python `connect()` binding is
+provided. For the simpler, read-only format summary, call
+`storq.inspect_format(database)`.
+
+Phase 2 also provides the higher-level managed SQLite connection:
+
+```python
+import storq
+
+with storq.open_database("example.sqlite") as database:
+    with database.transaction() as transaction:
+        transaction.execute(
+            "INSERT INTO items(name) VALUES (:name)",
+            {"name": "sample"},
+        )
+
+    print(database.fetchall("SELECT name FROM items"))
+    print(database.quick_check())
+```
+
+`open_database()` requires an existing file; it does not create a database
+implicitly. Positional parameters and named `:name`, `@name`, or `$name`
+parameters are bound safely. The `read_only=True` option rejects mutations.
+`quick_check()` and `integrity_check()` provide explicit SQLite health checks;
+they are not run automatically after every commit.
+
+Phase 3 adds verified backup generations:
+
+```python
+with storq.open_database("example.sqlite") as database:
+    manifest = database.create_backup(
+        "./example-backups",
+        retain=7,
+        full_integrity=False,
+    )
+    print(manifest["generation"], manifest["verified"])
+    print(database.list_verified_backups("./example-backups"))
+```
+
+`create_backup()` uses SQLite's native online backup operation while the
+source connection is active. It writes a new generation, verifies it with
+`quick_check` or `integrity_check`, writes a JSON manifest, and retains only
+the configured number of verified generations. Failed/interrupted backups are
+removed and are never listed as verified. A backup is a recovery candidate,
+not an automatic restore or repair operation.
+
+### Storq format and record operations
+
+`storq.format` is a small Python wrapper around the native Storq-format
+functions. The root-level functions offer the same operations.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import storq
+from storq import format as storq_format
+
+print(storq_format.supported_page_sizes())
+
+with TemporaryDirectory() as directory:
+    path = Path(directory) / "demo.storq"
+    storq_format.create(path, page_size=4096)
+    metadata = storq_format.inspect(path)
+    print(metadata.version, metadata.page_size, metadata.page_count)
+
+    manager = storq.RecordManager(str(path))
+    manager.open()
+    try:
+        record_id = manager.insert({"name": "sample", "active": True})
+        print(manager.exists(record_id), manager.read(record_id))
+        manager.update(record_id, {"name": "updated"})
+        print(manager.read(record_id))
+        manager.delete(record_id)
+        print(manager.exists(record_id))
+    finally:
+        manager.close()
+```
+
+`RecordManager` methods require an open manager. Use the returned record ID
+string with `read`, `update`, `delete`, and `exists`; stale or malformed IDs
+raise an error. `format.inspect(..., read_only=...)` always performs a
+read-only inspection; its `read_only` argument is currently ignored.
+
+### Generate a workload and record expected outcomes
+
+The generator creates descriptions, not SQL statements or database changes.
+The oracle stores the expected outcome separately so a caller-owned harness
+can compare it with its own results.
+
+```python
+import storq
+
+config = storq.WorkloadConfig()
+config.random_seed = 42
+config.operation_count = 20
+config.transaction_count = 4
+config.key_distribution = storq.KeyDistribution.Sequential
+
+transactions = storq.TransactionGenerator(config).generate()
+oracle = storq.TransactionOracle()
+for transaction in transactions:
+    oracle.register_transaction(transaction)
+    if transaction.expects_commit:
+        oracle.record_commit(
+            transaction.transaction_id, transaction.commit_synchronized
+        )
+    else:
+        oracle.record_rollback(transaction.transaction_id)
+
+print("Generated:", len(transactions))
+print("Tracked outcomes:", [
+    (item.transaction_id, item.expected_state)
+    for item in oracle.history
+])
+```
+
+`random_seed` makes generation repeatable for the same configuration.
+`key_distribution` and `scheduling_policy` select generator metadata; they do
+not execute or schedule work against a database.
+
+### Persistence-only index and WAL wrappers
+
+These wrappers expose only the operations shown here. They cannot insert or
+look up index entries, append WAL records, or analyze a SQLite WAL from
+Python. This example creates its files in a temporary directory; use only
+disposable data when trying these experimental formats.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import storq
+
+with TemporaryDirectory() as directory:
+    index = storq.HashIndex("example", Path(directory) / "example.index")
+    index.load()
+    index.save()
+
+    database_path = Path(directory) / "example.storq"
+    wal = storq.NativeWAL(database_path)
+    wal.open()
+    print("Last LSN:", wal.last_lsn)
+    wal.sync()
+```
+
+`NativeWAL` accepts a database path and opens its `.storq-wal` sidecar. The
+wrapper does not offer a Python API to populate the index or append WAL
+records, so these calls alone are not a complete persistence workflow.
+
+## `storq.format`
+
+This Python module wraps native Storq-format operations:
+
+- `supported_page_sizes()` returns page sizes. If the extension is absent it
+  returns a hard-coded list; that fallback does not prove native support.
+- `create(path, page_size=4096)` creates a Storq file; raises `RuntimeError` if
+  the extension is unavailable.
+- `inspect(path, read_only=True)` opens and validates the file. The
+  `read_only` parameter is currently ignored; the native operation always
+  opens read-only.
+
+## Root-level pure-Python exports
+
+`storq.__init__` re-exports these modules and classes/functions:
+
+### `storq.workflows`
+
+`Workflow`, `WorkflowBuilder`, `WorkflowConfig`, `WorkflowContext`,
+`WorkflowStatus`, `StepStatus`, `WorkflowResult`, `WorkflowEvent`,
+`WorkflowHistory`, `templates`, and `steps`. The `storq.workflows` submodule
+also exports `DependencyResolver`, `DependencyError`, `CheckpointManager`,
+`CheckpointError`, `CancellationManager`, `RetryManager`, `EventDispatcher`,
+`StepResult`, `serialize`, `serialize_json`, `save`, `deserialize`, and
+`SerializationError`. Details and limitations are in [Workflows and test
+suites](workflows-and-testing.md).
+
+### `storq.reporting`
+
+`Report`, `ReportMetadata`, `ReportSection`, `ReportFinding`,
+`ReportStatistics`, `ReportEvidence`, `ReportChart`, `ReportTimeline`,
+`ReportTable`, `ReportExportResult`, `ReportingConfig`, `ReportBuilder`,
+`ReportingEngine`, `ReportDataNormalizer`, `ReportComparison`,
+`compare_reports`, `ReportHistory`, `report_history`, and `reporting`. The
+`storq.reporting` submodule also exports `ReportTemplateRegistry`, `registry`,
+`VisualizationEngine`, and `OptionalDependencyError`. Details are in
+[Reports and benchmarks](reporting-and-benchmarking.md).
+
+### `storq.testing`
+
+`TestConfig`, `TestStatus`, `TestResult`, `SuiteResult`, `TestCase`,
+`TestSuite`, and the `testing` module alias (`storq.tests`).
+
+Built-in factories are `page_integrity()`, `wal_integrity()`,
+`recovery_consistency()`, `storage_reliability()`, `fault_tolerance()`,
+`transaction_consistency()`, and `concurrency_reliability()`. Only the
+`page_integrity()` case currently performs native format inspection. The
+others are capability placeholders, not actual checks.
+
+### `storq.benchmarking`
+
+`BenchmarkConfig`, `BenchmarkMeasurement`, `BenchmarkResult`,
+`BenchmarkEngine`, `Benchmark`, `BenchmarkSuite`, `BenchmarkComparison`,
+`compare_benchmarks`, `BenchmarkHistory`, `latency_stats`, `percentile`,
+`BenchmarkWorkload`, `WorkloadManager`, `workload`, and `create_workload`.
+Additional helpers are available from `storq.benchmarking`, including
+`mean`, `median`, `stddev`, `coefficient_of_variation`,
+`environment_fingerprint`, `detect_regressions`, `export_json`, and
+`export_csv`. See [Reports and benchmarks](reporting-and-benchmarking.md).
+
+## Error behavior and imports
+
+Native functions raise `storq._native.StorqNativeError` for native operation
+failures, or Python argument/type errors for invalid inputs. Do not interpret
+the pure-Python fallback's presence as proof of native functionality:
+
+```python
+import storq
+
+if not callable(storq.inspect_storq_database):
+    raise RuntimeError("Storq native extension is not installed")
+```

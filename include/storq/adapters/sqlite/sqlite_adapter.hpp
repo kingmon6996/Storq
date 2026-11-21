@@ -34,6 +34,7 @@ public:
     Result<void> commit() override;
     Result<void> rollback() override;
     bool is_active() const noexcept override;
+    SQLiteConnection& connection() noexcept { return connection_; }
 private:
     SQLiteConnection& connection_;
     bool active_{false};

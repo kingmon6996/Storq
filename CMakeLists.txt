@@ -15,9 +15,6 @@ else()
 endif()
 
 option(STORQ_BUILD_PYTHON "Build the Storq Python native extension" OFF)
-if(STORQ_BUILD_PYTHON)
-    add_subdirectory(python)
-endif()
 
 set(STORQ_CORE_SOURCES
     src/common/utilities.cpp
@@ -91,6 +88,10 @@ if(STORQ_BUILD_SHARED AND WIN32)
     set_target_properties(storq_core PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 endif()
 
+if(STORQ_BUILD_PYTHON)
+    add_subdirectory(python)
+endif()
+
 if(STORQ_BUILD_EXAMPLES)
     add_executable(storq_basic_runtime examples/basic_runtime.cpp)
     target_link_libraries(storq_basic_runtime PRIVATE Storq::core)
@@ -162,30 +163,32 @@ endif()
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
-install(TARGETS storq_core
-    EXPORT StorqTargets
-    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
-    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-)
-install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(EXPORT StorqTargets
-    FILE StorqTargets.cmake
-    NAMESPACE Storq::
-    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Storq
-)
-configure_package_config_file(
-    cmake/StorqConfig.cmake.in
-    ${CMAKE_CURRENT_BINARY_DIR}/StorqConfig.cmake
-    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Storq
-)
-write_basic_package_version_file(
-    ${CMAKE_CURRENT_BINARY_DIR}/StorqConfigVersion.cmake
-    VERSION ${PROJECT_VERSION}
-    COMPATIBILITY SameMajorVersion
-)
-install(FILES
-    ${CMAKE_CURRENT_BINARY_DIR}/StorqConfig.cmake
-    ${CMAKE_CURRENT_BINARY_DIR}/StorqConfigVersion.cmake
-    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Storq
-)
+if(NOT STORQ_BUILD_PYTHON)
+    install(TARGETS storq_core
+        EXPORT StorqTargets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    )
+    install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+    install(EXPORT StorqTargets
+        FILE StorqTargets.cmake
+        NAMESPACE Storq::
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Storq
+    )
+    configure_package_config_file(
+        cmake/StorqConfig.cmake.in
+        ${CMAKE_CURRENT_BINARY_DIR}/StorqConfig.cmake
+        INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Storq
+    )
+    write_basic_package_version_file(
+        ${CMAKE_CURRENT_BINARY_DIR}/StorqConfigVersion.cmake
+        VERSION ${PROJECT_VERSION}
+        COMPATIBILITY SameMajorVersion
+    )
+    install(FILES
+        ${CMAKE_CURRENT_BINARY_DIR}/StorqConfig.cmake
+        ${CMAKE_CURRENT_BINARY_DIR}/StorqConfigVersion.cmake
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Storq
+    )
+endif()
