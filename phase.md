@@ -193,7 +193,7 @@ future-phase work. The local build passed 27 tests and example 13.
 - Unsupported damage returns `incomplete` or `inconclusive`, not success.
 - Partial recovery reports omitted and rejected content.
 
-## Phase 7 — Verify and explicitly promote recovered output
+## Phase 7 — Verify and explicitly promote recovered output [DONE]
 
 **Goal:** Independently validate a candidate before any application switches
 to it.
@@ -220,6 +220,12 @@ path. Document open-connection handling, application downtime, and SQLite
 failed or partial verification.
 
 **Depends on:** Phase 6.
+
+**Status:** Implemented explicit candidate verification and promotion for
+SQLite integrity and foreign-key checks. Promotion is blocked unless the
+candidate passes, requires the managed connection to be closed, preserves a
+rollback copy, removes live source sidecars, and atomically replaces the
+source only after verification. Local build passed 29 tests and example 14.
 
 **Acceptance checks:** each verification result identifies the exact
 candidate and backup generation; failed/incomplete checks block promotion;

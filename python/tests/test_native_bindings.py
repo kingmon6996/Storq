@@ -218,6 +218,70 @@ def test_restore_rejects_tampered_backup_generation(tmp_path):
         assert plan["selected_generation"] is None
 
 
+def test_recovery_verification_and_explicit_promotion(tmp_path):
+    database = tmp_path / "source.sqlite"
+    backup_directory = tmp_path / "backups"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+        connection.execute("INSERT INTO items(name) VALUES (?)", ("old",))
+        connection.commit()
+
+    managed = storq.open_database(database)
+    managed.close()
+    with storq.open_database(database) as managed:
+        manifest = managed.create_backup(backup_directory)
+        candidate = tmp_path / "candidate.sqlite"
+        managed.restore_backup_to(candidate, backup_directory)
+
+        verification = managed.verify_recovered_candidate(candidate)
+        assert verification["status"] == "passed"
+        assert verification["integrity_check"] == "passed"
+        assert verification["foreign_key_check"] == "passed"
+
+        managed.close()
+        promotion = managed.promote_recovered_candidate(
+            candidate,
+            rollback_directory=tmp_path / "rollbacks",
+        )
+        assert promotion["promoted"] is True
+        assert not candidate.exists()
+        assert Path(promotion["rollback"]).exists()
+
+        with closing(sqlite3.connect(database)) as promoted:
+            assert promoted.execute("SELECT name FROM items").fetchall() == [("old",)]
+
+    assert manifest["verified"] is True
+
+
+def test_verification_blocks_foreign_key_violation(tmp_path):
+    database = tmp_path / "source.sqlite"
+    candidate = tmp_path / "candidate.sqlite"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+    with closing(sqlite3.connect(candidate)) as connection:
+        connection.execute("PRAGMA foreign_keys=OFF")
+        connection.execute(
+            "CREATE TABLE parents (id INTEGER PRIMARY KEY)"
+        )
+        connection.execute(
+            "CREATE TABLE children "
+            "(id INTEGER PRIMARY KEY, parent_id INTEGER,"
+            "FOREIGN KEY(parent_id) REFERENCES parents(id))"
+        )
+        connection.execute("INSERT INTO children(parent_id) VALUES (999)")
+        connection.commit()
+
+    with storq.open_database(database) as managed:
+        verification = managed.verify_recovered_candidate(candidate)
+        assert verification["status"] == "failed"
+        assert verification["foreign_key_check"] == "failed"
+
+        managed.close()
+        promotion = managed.promote_recovered_candidate(candidate)
+        assert promotion["promoted"] is False
+        assert promotion["status"] == "blocked"
+
+
 def test_evidence_workspace_preserves_source_and_records_actions(tmp_path):
     source = tmp_path / "source.sqlite"
     with closing(sqlite3.connect(source)) as connection:

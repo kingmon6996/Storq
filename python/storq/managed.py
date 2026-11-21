@@ -298,6 +298,202 @@ class ManagedSQLiteDatabase:
         )
         return manifest
 
+    def verify_recovered_candidate(
+        self,
+        candidate: str | Path,
+        *,
+        full_integrity: bool = True,
+        check_foreign_keys: bool = True,
+    ) -> dict[str, Any]:
+        candidate_path = Path(candidate).expanduser().resolve(strict=False)
+        source_path = self.path.resolve(strict=False)
+        if candidate_path == source_path:
+            raise ValueError("Candidate must differ from the source database")
+        if not candidate_path.exists():
+            return {
+                "status": "failed",
+                "candidate": str(candidate_path),
+                "integrity_check": "not_run",
+                "foreign_key_check": "not_run",
+                "source_hash": sha256(self.path.read_bytes()).hexdigest(),
+                "candidate_hash": None,
+                "limitations": ["The recovered candidate does not exist."],
+            }
+        if not candidate_path.is_file():
+            raise ValueError("Candidate must be a regular file")
+
+        integrity_status = "passed"
+        integrity_rows: list[str] = []
+        foreign_key_rows: list[list[Any]] = []
+        foreign_key_status = "not_checked"
+        try:
+            with closing(sqlite3.connect(
+                f"file:{candidate_path}?mode=ro",
+                uri=True,
+            )) as connection:
+                pragma = "PRAGMA integrity_check" if full_integrity \
+                    else "PRAGMA quick_check"
+                integrity_rows = [
+                    str(row[0]) for row in connection.execute(pragma).fetchall()
+                ]
+                integrity_status = (
+                    "passed"
+                    if len(integrity_rows) == 1
+                    and integrity_rows[0].lower() == "ok"
+                    else "failed"
+                )
+                if check_foreign_keys:
+                    foreign_key_rows = [
+                        list(row) for row in connection.execute(
+                            "PRAGMA foreign_key_check"
+                        ).fetchall()
+                    ]
+                    foreign_key_status = (
+                        "passed" if not foreign_key_rows else "failed"
+                    )
+        except sqlite3.Error as error:
+            integrity_status = "failed"
+            integrity_rows = [str(error)]
+
+        candidate_hash = sha256(candidate_path.read_bytes()).hexdigest()
+        source_hash = sha256(self.path.read_bytes()).hexdigest()
+        status = "passed"
+        limitations: list[str] = []
+        if integrity_status != "passed":
+            status = "failed"
+            limitations.append("SQLite integrity validation did not pass.")
+        if check_foreign_keys and foreign_key_status == "failed":
+            status = "failed"
+            limitations.append("Foreign-key validation found violations.")
+        if not integrity_rows:
+            status = "inconclusive"
+            limitations.append("Integrity validation returned no result.")
+
+        result = {
+            "status": status,
+            "candidate": str(candidate_path),
+            "source": str(source_path),
+            "integrity_check": integrity_status,
+            "integrity_rows": integrity_rows,
+            "foreign_key_check": foreign_key_status,
+            "foreign_key_rows": foreign_key_rows,
+            "source_hash": source_hash,
+            "candidate_hash": candidate_hash,
+            "limitations": limitations,
+        }
+        action_path = candidate_path.with_suffix(
+            candidate_path.suffix + ".storq-verification.json"
+        )
+        action_path.write_text(
+            json.dumps(result, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        return result
+
+    def promote_recovered_candidate(
+        self,
+        candidate: str | Path,
+        *,
+        full_integrity: bool = True,
+        check_foreign_keys: bool = True,
+        rollback_directory: str | Path | None = None,
+    ) -> dict[str, Any]:
+        if self.is_open:
+            raise RuntimeError(
+                "Close the managed connection before promoting a candidate"
+            )
+
+        candidate_path = Path(candidate).expanduser().resolve(strict=False)
+        source_path = self.path.resolve(strict=False)
+        if candidate_path == source_path:
+            raise ValueError("Candidate must differ from the source database")
+        if not candidate_path.exists():
+            raise FileNotFoundError(f"Recovered candidate does not exist: {candidate_path}")
+
+        verification = self.verify_recovered_candidate(
+            candidate_path,
+            full_integrity=full_integrity,
+            check_foreign_keys=check_foreign_keys,
+        )
+        if verification["status"] != "passed":
+            return {
+                "status": "blocked",
+                "promoted": False,
+                "candidate": str(candidate_path),
+                "source": str(source_path),
+                "verification": verification,
+                "rollback": None,
+                "limitations": [
+                    "Promotion blocked until candidate verification passes.",
+                    *verification["limitations"],
+                ],
+            }
+
+        rollback_root = (
+            Path(rollback_directory)
+            if rollback_directory is not None
+            else source_path.with_name(source_path.name + ".storq-rollbacks")
+        )
+        rollback_root.mkdir(parents=True, exist_ok=True)
+        rollback = rollback_root / (
+            source_path.name + "."
+            + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            + ".rollback"
+        )
+        if rollback.exists():
+            rollback = rollback.with_name(
+                rollback.name + "-" + uuid.uuid4().hex
+            )
+
+        import shutil
+
+        shutil.copy2(source_path, rollback)
+        for sidecar_suffix in ("-wal", "-shm"):
+            sidecar = Path(str(source_path) + sidecar_suffix)
+            if sidecar.exists():
+                sidecar.unlink()
+
+        promoted = False
+        try:
+            temporary_source = source_path.with_name(
+                source_path.name + ".storq-promotion.tmp"
+            )
+            temporary_source.unlink(missing_ok=True)
+            shutil.copy2(candidate_path, temporary_source)
+            temporary_source.replace(source_path)
+            promoted = True
+        except BaseException:
+            if rollback.exists():
+                shutil.copy2(rollback, source_path)
+            raise
+
+        if promoted:
+            candidate_path.unlink(missing_ok=True)
+            for suffix in ("-wal", "-shm"):
+                candidate_sidecar = Path(str(candidate_path) + suffix)
+                candidate_sidecar.unlink(missing_ok=True)
+
+        manifest = {
+            "status": "promoted",
+            "promoted": True,
+            "candidate": str(candidate_path),
+            "source": str(source_path),
+            "rollback": str(rollback.resolve()),
+            "source_hash_before": verification["source_hash"],
+            "candidate_hash": verification["candidate_hash"],
+            "verification": verification,
+            "promoted_at": datetime.now(timezone.utc).isoformat(),
+            "limitations": [],
+        }
+        manifest_path = rollback_root / (
+            rollback.name + ".promotion.json"
+        )
+        manifest_path.write_text(
+            json.dumps(manifest, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        return manifest
+
 
 def open_database(path: str | Path, *, read_only: bool = False,
                   timeout_ms: int = 5000) -> ManagedSQLiteDatabase:

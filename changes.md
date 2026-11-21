@@ -71,7 +71,7 @@ exist before recovery is attempted:
 5. **Done:** connect read-only format, page and WAL diagnosis.
 6. **Done (backup restore; salvage future):** restore verified backups to
    distinct candidates.
-7. Verify and explicitly promote recovered output.
+7. **Done:** verify and explicitly promote recovered output.
 8. Add deterministic fault/crash testing and forensic evidence.
 9. Expose stable Python APIs and pass cross-platform test/release gates.
 

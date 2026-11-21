@@ -238,6 +238,32 @@ candidate path. It refuses to use the source as the candidate and never
 modifies the source. This is a restore candidate, not automatic promotion or
 salvage.
 
+## Phase 7: verify and explicitly promote
+
+Verification is independent of restore execution:
+
+```python
+verification = database.verify_recovered_candidate(
+    "recovered.sqlite",
+    full_integrity=True,
+    check_foreign_keys=True,
+)
+print(verification["status"])
+
+if verification["status"] == "passed":
+    promotion = database.promote_recovered_candidate(
+        "recovered.sqlite",
+        rollback_directory="./rollbacks",
+    )
+    print(promotion)
+```
+
+Promotion requires the managed connection to be closed. It refuses candidates
+that fail SQLite integrity or foreign-key checks. After verification, Storq
+copies the original source to a rollback file, removes live `-wal`/`-shm`
+sidecars, promotes the candidate as the new source, and retains a rollback
+manifest. Promotion is explicit and never replaces a failed candidate.
+
 ### Storq format and record operations
 
 `storq.format` is a small Python wrapper around the native Storq-format
