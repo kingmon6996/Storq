@@ -159,6 +159,65 @@ def test_managed_sqlite_verified_backup_generations(tmp_path):
         assert len(managed.list_verified_backups(backup_directory)) == 2
 
 
+def test_verified_backup_restore_writes_distinct_candidate(tmp_path):
+    database = tmp_path / "source.sqlite"
+    backup_directory = tmp_path / "backups"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+        connection.execute("INSERT INTO items(name) VALUES (?)", ("before",))
+        connection.commit()
+
+    with storq.open_database(database) as managed:
+        first = managed.create_backup(backup_directory)
+        managed.execute("INSERT INTO items(name) VALUES (?)", "after")
+        second = managed.create_backup(backup_directory)
+        source_hash = file_sha256(database)
+
+        plan = managed.plan_restore(backup_directory)
+        assert plan["status"] == "ready"
+        assert plan["selected_generation"] == second["generation"]
+
+        candidate = tmp_path / "recovered.sqlite"
+        result = managed.restore_backup_to(candidate, backup_directory)
+
+        assert result["status"] == "restored"
+        assert result["source_modified"] is False
+        assert result["selected_generation"] == second["generation"]
+        assert candidate.exists()
+        assert candidate.resolve() != database.resolve()
+        assert file_sha256(database) == source_hash
+
+        with closing(sqlite3.connect(candidate)) as restored:
+            rows = restored.execute("SELECT name FROM items").fetchall()
+            assert rows == [("before",), ("after",)]
+
+        try:
+            managed.restore_backup_to(database, backup_directory)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Restore attempted to overwrite the source")
+
+
+def test_restore_rejects_tampered_backup_generation(tmp_path):
+    database = tmp_path / "source.sqlite"
+    backup_directory = tmp_path / "backups"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+
+    with storq.open_database(database) as managed:
+        manifest = managed.create_backup(backup_directory)
+        backup = Path(manifest["backup"])
+        data = bytearray(backup.read_bytes())
+        data[-1] ^= 0xff
+        backup.write_bytes(data)
+
+        assert managed.list_verified_backups(backup_directory) == []
+        plan = managed.plan_restore(backup_directory)
+        assert plan["status"] == "incomplete"
+        assert plan["selected_generation"] is None
+
+
 def test_evidence_workspace_preserves_source_and_records_actions(tmp_path):
     source = tmp_path / "source.sqlite"
     with closing(sqlite3.connect(source)) as connection:

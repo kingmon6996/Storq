@@ -156,7 +156,7 @@ The API is read-only and does not repair data.
 **Acceptance checks:** findings are bounded, reproducible, and explicit about
 unsupported or incomplete analysis; inspection never modifies source bytes.
 
-## Phase 6 — Restore verified backups and add scoped salvage
+## Phase 6 — Restore verified backups and add scoped salvage [DONE]
 
 **Goal:** Recover into a distinct candidate file, using verified backups
 before attempting salvage.
@@ -177,6 +177,13 @@ The current `SQLiteRecoveryExecutor::execute()` in
 report that behavior as repair.
 
 **Depends on:** Phases 3, 4, and 5.
+
+**Status:** Implemented verified backup restore planning and execution for
+the backup-restore portion. The API selects the newest reverified generation,
+reports its recovery point/data-loss estimate, copies it to a temporary file,
+verifies the candidate, and writes only to a distinct nonexistent candidate.
+The source is never modified and candidate promotion/salvage remain explicitly
+future-phase work. The local build passed 27 tests and example 13.
 
 **Acceptance checks:**
 

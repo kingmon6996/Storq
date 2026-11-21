@@ -211,6 +211,33 @@ page and WAL findings include severity, location, description, expected and
 observed values, and completeness status. It opens inspected files read-only
 and never repairs or changes the source.
 
+## Phase 6: restore a verified backup
+
+Restore planning and execution create a separate candidate:
+
+```python
+with storq.open_database("source.sqlite") as database:
+    plan = database.plan_restore(
+        "./example-backups",
+        candidate="recovered.sqlite",
+    )
+    print(plan)
+
+    if plan["status"] == "ready":
+        result = database.restore_backup_to(
+            "recovered.sqlite",
+            "./example-backups",
+            full_integrity=True,
+        )
+        print(result)
+```
+
+The restore rechecks the selected backup hash and SQLite integrity, then
+copies it to a temporary file and atomically replaces only the nonexistent
+candidate path. It refuses to use the source as the candidate and never
+modifies the source. This is a restore candidate, not automatic promotion or
+salvage.
+
 ### Storq format and record operations
 
 `storq.format` is a small Python wrapper around the native Storq-format

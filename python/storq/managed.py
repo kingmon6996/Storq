@@ -185,11 +185,118 @@ class ManagedSQLiteDatabase:
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
                 backup = Path(data.get("backup", ""))
-                if data.get("verified") is True and backup.exists():
+                expected_hash = data.get("sha256")
+                if (
+                    data.get("verified") is True
+                    and backup.exists()
+                    and backup.is_file()
+                    and expected_hash
+                    and sha256(backup.read_bytes()).hexdigest() == expected_hash
+                ):
                     manifests.append(data)
             except (OSError, json.JSONDecodeError):
                 continue
         return sorted(manifests, key=lambda item: item["created_at"], reverse=True)
+
+    def plan_restore(self, backup_directory: str | Path | None = None,
+                     candidate: str | Path | None = None) -> dict[str, Any]:
+        verified = self.list_verified_backups(backup_directory)
+        if not verified:
+            return {
+                "status": "incomplete",
+                "reason": "No verified backup generation is available.",
+                "selected_generation": None,
+                "candidate": None,
+                "potential_data_loss": None,
+            }
+
+        selected = verified[0]
+        candidate_path = Path(candidate) if candidate is not None \
+            else self.path.with_name(self.path.name + ".recovery-candidate.sqlite")
+        candidate_path = candidate_path.resolve(strict=False)
+        source_path = self.path.resolve(strict=False)
+        if candidate_path == source_path:
+            raise ValueError("Restore candidate must differ from the source database")
+        if candidate_path.exists():
+            raise FileExistsError(
+                f"Restore candidate already exists: {candidate_path}"
+            )
+
+        created_at = datetime.fromisoformat(selected["created_at"])
+        data_loss_seconds = max(
+            0.0,
+            (datetime.now(timezone.utc) - created_at).total_seconds(),
+        )
+        return {
+            "status": "ready",
+            "selected_generation": selected["generation"],
+            "selected_backup": selected["backup"],
+            "selected_created_at": selected["created_at"],
+            "candidate": str(candidate_path),
+            "potential_data_loss_seconds": data_loss_seconds,
+        }
+
+    def restore_backup_to(self, candidate: str | Path,
+                          backup_directory: str | Path | None = None,
+                          full_integrity: bool = True) -> dict[str, Any]:
+        plan = self.plan_restore(backup_directory, candidate)
+        if plan["status"] != "ready":
+            return plan
+
+        candidate_path = Path(plan["candidate"])
+        selected_backup = Path(plan["selected_backup"])
+        source_path = self.path.resolve(strict=False)
+        if candidate_path == source_path:
+            raise ValueError("Restore candidate must differ from the source database")
+        if candidate_path.exists():
+            raise FileExistsError(
+                f"Restore candidate already exists: {candidate_path}"
+            )
+        candidate_path.parent.mkdir(parents=True, exist_ok=True)
+
+        import shutil
+
+        temporary = candidate_path.with_name(
+            candidate_path.name + ".storq-restore.tmp"
+        )
+        temporary.unlink(missing_ok=True)
+        try:
+            shutil.copy2(selected_backup, temporary)
+            with closing(sqlite3.connect(f"file:{temporary}?mode=ro", uri=True)) as connection:
+                pragma = "PRAGMA integrity_check" if full_integrity \
+                    else "PRAGMA quick_check"
+                rows = connection.execute(pragma).fetchall()
+                verification = len(rows) == 1 and str(rows[0][0]).lower() == "ok"
+            if not verification:
+                raise RuntimeError(
+                    "Restored candidate failed SQLite verification"
+                )
+            temporary.replace(candidate_path)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            candidate_path.unlink(missing_ok=True)
+            raise
+
+        manifest = {
+            "status": "restored",
+            "source": str(source_path),
+            "candidate": str(candidate_path.resolve()),
+            "selected_generation": plan["selected_generation"],
+            "selected_created_at": plan["selected_created_at"],
+            "potential_data_loss_seconds": plan["potential_data_loss_seconds"],
+            "candidate_sha256": sha256(candidate_path.read_bytes()).hexdigest(),
+            "verification": "integrity_check" if full_integrity else "quick_check",
+            "verified": True,
+            "source_modified": False,
+        }
+        action_path = candidate_path.with_suffix(
+            candidate_path.suffix + ".storq-restore.json"
+        )
+        action_path.write_text(
+            json.dumps(manifest, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        return manifest
 
 
 def open_database(path: str | Path, *, read_only: bool = False,
