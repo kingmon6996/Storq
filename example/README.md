@@ -24,6 +24,7 @@ The experimental Storq file and record examples are not transactional.
 | `example_9.py` | Managed SQLite connection, transactions, bound parameters and health checks |
 | `example_10.py` | Verified SQLite online-backup generations and manifests |
 | `example_11.py` | Isolated evidence workspace, hashes and action log |
+| `example_12.py` | Read-only format, page and WAL diagnosis |
 
 These examples intentionally do not call Python APIs for page/WAL analysis,
 fault injection, crash simulation, recovery verification or forensics: those

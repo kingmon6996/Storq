@@ -190,6 +190,27 @@ recorded in a JSON manifest plus append-only JSONL action log. Candidate paths
 must remain inside the workspace and use plain filenames. Evidence verification
 detects source changes and evidence corruption; it does not repair data.
 
+## Read-only database diagnosis
+
+Phase 5 combines format, bounded page, and optional SQLite WAL analysis:
+
+```python
+diagnosis = storq.diagnose_database(
+    "sample.sqlite",
+    include_wal=True,
+    maximum_pages=100000,
+    maximum_frames=1000000,
+)
+print(diagnosis["format"])
+print(diagnosis["pages"])
+print(diagnosis["wal"])
+```
+
+`diagnose_database()` returns JSON-safe dictionaries and SHA-256 hashes. Native
+page and WAL findings include severity, location, description, expected and
+observed values, and completeness status. It opens inspected files read-only
+and never repairs or changes the source.
+
 ### Storq format and record operations
 
 `storq.format` is a small Python wrapper around the native Storq-format

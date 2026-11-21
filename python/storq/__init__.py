@@ -29,6 +29,8 @@ inspect_format = getattr(_native, "inspect_format", None)
 supported_storq_page_sizes = getattr(_native, "supported_storq_page_sizes", None)
 create_storq_database = getattr(_native, "create_storq_database", None)
 inspect_storq_database = getattr(_native, "inspect_storq_database", None)
+scan_database_pages = getattr(_native, "scan_database_pages", None)
+inspect_sqlite_wal = getattr(_native, "inspect_sqlite_wal", None)
 RecordID = getattr(_native, "RecordID", None)
 RecordManager = getattr(_native, "RecordManager", None)
 HashIndex = getattr(_native, "HashIndex", None)
@@ -36,6 +38,7 @@ NativeWAL = getattr(_native, "NativeWAL", None)
 
 from .managed import ManagedSQLiteDatabase, open_database
 from .evidence import EvidenceWorkspace, create_evidence_workspace, file_sha256
+from .diagnosis import diagnose_database
 
 # Workflow orchestration API
 from . import workflows
@@ -75,8 +78,10 @@ __all__ = [
     "SnapshotRequest", "SnapshotMetadata", "SQLiteSnapshot",
     "open_database",
     "EvidenceWorkspace", "create_evidence_workspace", "file_sha256",
+    "diagnose_database",
     "TransactionOracle", "KeyDistribution", "SchedulingPolicy",
     "inspect_format",
+    "scan_database_pages", "inspect_sqlite_wal",
     "supported_storq_page_sizes", "create_storq_database", "inspect_storq_database",
     "RecordID", "RecordManager",
     "HashIndex", "NativeWAL",

@@ -68,7 +68,7 @@ exist before recovery is attempted:
 2. **Done:** implement managed SQLite connections and transaction-safe writes.
 3. **Done:** create consistent, verified backup generations.
 4. **Done:** harden evidence and isolated workspaces.
-5. Connect read-only diagnosis.
+5. **Done:** connect read-only format, page and WAL diagnosis.
 6. Restore verified backups and add narrowly scoped salvage.
 7. Verify and explicitly promote recovered output.
 8. Add deterministic fault/crash testing and forensic evidence.

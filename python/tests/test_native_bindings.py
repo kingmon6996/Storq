@@ -93,6 +93,43 @@ def test_managed_sqlite_read_only_rejects_writes(tmp_path):
             raise AssertionError("read-only managed connection accepted a write")
 
 
+def test_read_only_database_diagnosis(tmp_path):
+    database = tmp_path / "diagnosis.sqlite"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+        connection.execute("INSERT INTO items(name) VALUES (?)", ("healthy",))
+        connection.commit()
+
+    before = file_sha256(database)
+    diagnosis = storq.diagnose_database(database)
+    after = file_sha256(database)
+
+    assert before == after
+    assert diagnosis["format"]["header_valid"] is True
+    assert diagnosis["pages"]["complete_analysis"] is True
+    assert diagnosis["wal"]["status"] in {"absent", "analyzed"}
+
+
+def test_database_diagnosis_reports_page_damage_without_modifying_source(tmp_path):
+    database = tmp_path / "damaged.sqlite"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+        connection.execute("INSERT INTO items(name) VALUES (?)", ("data",))
+        connection.commit()
+
+    data = bytearray(database.read_bytes())
+    if len(data) >= 100:
+        data[100] ^= 0xff
+        database.write_bytes(data)
+    before = file_sha256(database)
+
+    diagnosis = storq.diagnose_database(database)
+
+    assert file_sha256(database) == before
+    assert "pages" in diagnosis
+    assert "findings" in diagnosis["pages"]
+
+
 def test_managed_sqlite_verified_backup_generations(tmp_path):
     database = tmp_path / "backed-up.sqlite"
     backup_directory = tmp_path / "backups"

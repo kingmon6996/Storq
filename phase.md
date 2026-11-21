@@ -125,7 +125,7 @@ promotion remain future phases.
 clearly; the destination cannot alias the source; workspace escape attempts
 are rejected; actions and evidence can be correlated with a backup generation.
 
-## Phase 5 — Connect read-only diagnosis
+## Phase 5 — Connect read-only diagnosis [DONE]
 
 **Goal:** Produce structured findings without changing the database.
 
@@ -145,6 +145,13 @@ Relevant starting points: `src/format/format_inspector.cpp`,
 
 **Depends on:** Phase 4 workspace/evidence conventions. This phase may be
 developed in parallel with backup work, but must remain read-only.
+
+**Status:** Implemented as native page/WAL bindings plus
+`storq.diagnose_database()`. The result combines format, bounded page
+analysis, optional SQLite WAL analysis, SHA-256 source identity, completeness
+limitations, and structured findings. The local CPython 3.14 Windows wheel
+builds and the suite passes with healthy and damaged-fixture diagnosis tests.
+The API is read-only and does not repair data.
 
 **Acceptance checks:** findings are bounded, reproducible, and explicit about
 unsupported or incomplete analysis; inspection never modifies source bytes.
