@@ -35,6 +35,7 @@ HashIndex = getattr(_native, "HashIndex", None)
 NativeWAL = getattr(_native, "NativeWAL", None)
 
 from .managed import ManagedSQLiteDatabase, open_database
+from .evidence import EvidenceWorkspace, create_evidence_workspace, file_sha256
 
 # Workflow orchestration API
 from . import workflows
@@ -73,6 +74,7 @@ __all__ = [
     "SQLiteConnection", "SQLiteTransaction", "ManagedSQLiteDatabase",
     "SnapshotRequest", "SnapshotMetadata", "SQLiteSnapshot",
     "open_database",
+    "EvidenceWorkspace", "create_evidence_workspace", "file_sha256",
     "TransactionOracle", "KeyDistribution", "SchedulingPolicy",
     "inspect_format",
     "supported_storq_page_sizes", "create_storq_database", "inspect_storq_database",

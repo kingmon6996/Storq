@@ -3,6 +3,7 @@ from contextlib import closing
 from pathlib import Path
 
 import storq
+from storq.evidence import EvidenceWorkspace, create_evidence_workspace, file_sha256
 
 
 def test_inspect_format_initializes_native_inspector(tmp_path):
@@ -119,3 +120,40 @@ def test_managed_sqlite_verified_backup_generations(tmp_path):
         managed.execute("INSERT INTO items(name) VALUES (?)", "third")
         managed.create_backup(backup_directory, retain=2)
         assert len(managed.list_verified_backups(backup_directory)) == 2
+
+
+def test_evidence_workspace_preserves_source_and_records_actions(tmp_path):
+    source = tmp_path / "source.sqlite"
+    with closing(sqlite3.connect(source)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+    source_hash = file_sha256(source)
+
+    workspace_root = tmp_path / "evidence"
+    evidence = create_evidence_workspace(
+        source,
+        workspace_root,
+        {"generation": "backup-1", "verified": True},
+    )
+
+    assert evidence.evidence.exists()
+    assert evidence.verify()["source_unchanged"] is True
+    assert evidence.verify()["evidence_valid"] is True
+    assert evidence.to_dict()["source_sha256"] == source_hash
+    assert evidence.action_log.exists()
+    assert "evidence_created" in evidence.action_log.read_text(encoding="utf-8")
+    assert "evidence_verified" in evidence.action_log.read_text(encoding="utf-8")
+
+    candidate = evidence.new_candidate("candidate.sqlite")
+    assert candidate.parent == evidence.workspace
+    try:
+        evidence.new_candidate("../escape.sqlite")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Evidence workspace allowed a workspace escape")
+
+    with closing(sqlite3.connect(source)) as connection:
+        connection.execute("INSERT INTO items DEFAULT VALUES")
+        connection.commit()
+    result = evidence.verify()
+    assert result["source_unchanged"] is False

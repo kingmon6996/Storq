@@ -166,6 +166,30 @@ the configured number of verified generations. Failed/interrupted backups are
 removed and are never listed as verified. A backup is a recovery candidate,
 not an automatic restore or repair operation.
 
+## Evidence workspaces
+
+Phase 4 provides isolated evidence copies for later diagnosis or recovery:
+
+```python
+from pathlib import Path
+import storq
+
+workspace = storq.create_evidence_workspace(
+    "damaged.sqlite",
+    Path("evidence-root"),
+)
+
+print(workspace.verify())
+print(workspace.to_dict())
+print(workspace.action_log)
+candidate = workspace.new_candidate("candidate.sqlite")
+```
+
+The source is copied into a unique subdirectory, hashed before and after, and
+recorded in a JSON manifest plus append-only JSONL action log. Candidate paths
+must remain inside the workspace and use plain filenames. Evidence verification
+detects source changes and evidence corruption; it does not repair data.
+
 ### Storq format and record operations
 
 `storq.format` is a small Python wrapper around the native Storq-format

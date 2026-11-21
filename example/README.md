@@ -23,6 +23,7 @@ The experimental Storq file and record examples are not transactional.
 | `example_8.py` | Persistence-only hash-index and native-WAL wrappers |
 | `example_9.py` | Managed SQLite connection, transactions, bound parameters and health checks |
 | `example_10.py` | Verified SQLite online-backup generations and manifests |
+| `example_11.py` | Isolated evidence workspace, hashes and action log |
 
 These examples intentionally do not call Python APIs for page/WAL analysis,
 fault injection, crash simulation, recovery verification or forensics: those

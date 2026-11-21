@@ -97,7 +97,7 @@ backup generations. Automatic restore and promotion remain unimplemented.
 - An interrupted backup cannot replace a prior verified generation.
 - Retention never removes the last verified recovery point.
 
-## Phase 4 — Harden evidence and workspace handling
+## Phase 4 — Harden evidence and workspace handling [DONE]
 
 **Goal:** Make diagnosis and restore operations reproducible and prevent
 accidental source modification.
@@ -113,6 +113,13 @@ workspace traversal. Keep all intermediate files within the authorized
 workspace.
 
 **Depends on:** Phase 1; backup metadata from Phase 3.
+
+**Status:** [DONE] Implemented as `EvidenceWorkspace` / `create_evidence_workspace`
+with unique isolated subdirectories, source/evidence SHA-256 verification,
+JSON manifests, append-only JSONL action logs, source/symlink/path checks,
+and plain-filename candidate reservation. Local validation verifies source
+modification detection and workspace escape rejection. Recovery and candidate
+promotion remain future phases.
 
 **Acceptance checks:** source hashes remain unchanged; invalid paths fail
 clearly; the destination cannot alias the source; workspace escape attempts

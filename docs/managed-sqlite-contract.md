@@ -4,8 +4,9 @@ This document records the design decisions for Phase 1 of the
 [managed SQLite and recovery roadmap](../phase.md). It defines a target
 contract. Phase 2 now implements the initial `open_database()` connection
 surface. Phase 3 now implements generation-based online backups and verified
-backup listing. Automatic recovery and candidate promotion remain future
-phases.
+backup listing. Phase 4 adds isolated evidence workspaces and SHA-256
+source/evidence verification. Automatic recovery and candidate promotion remain
+future phases.
 
 ## Scope and compatibility
 

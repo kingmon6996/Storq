@@ -67,7 +67,7 @@ exist before recovery is attempted:
    [docs/managed-sqlite-contract.md](docs/managed-sqlite-contract.md).
 2. **Done:** implement managed SQLite connections and transaction-safe writes.
 3. **Done:** create consistent, verified backup generations.
-4. Harden evidence and isolated workspaces.
+4. **Done:** harden evidence and isolated workspaces.
 5. Connect read-only diagnosis.
 6. Restore verified backups and add narrowly scoped salvage.
 7. Verify and explicitly promote recovered output.
