@@ -33,14 +33,23 @@ execute SQL or replay those transactions against a database.
 `storq.Benchmark` measures the Python callback passed to its `run()` method;
 its database/profile metadata does not make it generate or execute SQL.
 
+### Phase 8 disposable fault scenarios
+
+`storq.run_fault_scenario()` runs caller-controlled workloads against an
+isolated copy and records deterministic truncate, byte-corruption, and
+interruption simulations plus diagnosis and evidence hashes. It does not
+intercept unrelated processes or prove physical power-loss durability.
+
+`storq.generate_sqlite_fixtures()` creates healthy, truncated, malformed,
+WAL-backed, and backup SQLite fixtures in a disposable directory.
+
 ## Not exposed or not implemented through Python
 
 The installed Python package does not currently provide APIs for:
 
-- SQLite page/B-tree or SQLite WAL analysis
-- Fault injection or crash simulation
+- General SQLite repair or arbitrary-schema recovery
+- Physical power-loss guarantees
 - Recovery verification or automated repair
-- Forensics and evidence correlation
 - Executing generated transactions as a fault/crash/recovery harness
 - A complete transactional Storq database engine
 

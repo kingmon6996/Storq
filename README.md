@@ -12,22 +12,25 @@ workflow orchestration, reports, and callback-based benchmarks. Some
 reliability workflows and analyses are not exposed or implemented in Python;
 see the [limitations](docs/safety-and-limitations.md).
 
+Source code, releases, and issue tracking:
+<https://github.com/PRAVANJAN1/storq-low>
+
 ## Install
 
-Install the `storq` distribution; the Python import name is also `storq`:
+Install the `storq-test` distribution; the Python import name is `storq`:
 
 ```shell
-python -m pip install storq
+python -m pip install storq-test
 ```
 
 For optional visualization and PDF-report dependencies:
 
 ```shell
-python -m pip install "storq[full-reporting]"
+python -m pip install "storq-test[full-reporting]"
 ```
 
 Prebuilt wheels are built for CPython 3.10–3.14 on Linux, Windows, and macOS.
-The release workflow targets the PyPI project `storq`.
+The release workflow targets the PyPI project `storq-test`.
 
 ## Quick start
 
@@ -37,6 +40,12 @@ import storq
 result = storq.inspect_format("sample.sqlite")
 print(result.format, result.page_size, result.page_count)
 print(result.header_valid, result.structure_valid)
+```
+
+Run the repository-wide implemented-API smoke test from the repository root:
+
+```shell
+python test.py
 ```
 
 Check that the compiled extension is available when using native APIs:
@@ -81,4 +90,3 @@ reference, workflows and testing, reporting and benchmarking, and safety
 limitations. Runnable scripts for the supported Python API are in
 [example/](example/README.md). All user-facing examples are for the
 pip-installed Python SDK. The proposed work for adding recovery and repair
-features is in [changes.md](changes.md).

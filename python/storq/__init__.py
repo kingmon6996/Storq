@@ -1,3 +1,17 @@
+﻿# Copyright 2026 Team Classic Clove
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 try:
     from . import _native as _native
 except ImportError:
@@ -40,6 +54,7 @@ from .managed import ManagedSQLiteDatabase, open_database
 from .evidence import EvidenceWorkspace, create_evidence_workspace, file_sha256
 from .diagnosis import diagnose_database
 from .forensics import FaultConfiguration, run_fault_scenario
+from .fixtures import generate_sqlite_fixtures
 
 # Workflow orchestration API
 from . import workflows
@@ -81,6 +96,7 @@ __all__ = [
     "EvidenceWorkspace", "create_evidence_workspace", "file_sha256",
     "diagnose_database",
     "FaultConfiguration", "run_fault_scenario",
+    "generate_sqlite_fixtures",
     "TransactionOracle", "KeyDistribution", "SchedulingPolicy",
     "inspect_format",
     "scan_database_pages", "inspect_sqlite_wal",

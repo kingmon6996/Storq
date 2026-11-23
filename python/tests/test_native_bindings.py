@@ -365,3 +365,14 @@ def test_fault_scenario_rejects_non_disposable_fault_target(tmp_path):
     assert report["source_unchanged"] is True
     assert report["observed"]["execution_errors"]
     assert report["working_copy"] != str(source.resolve())
+
+
+def test_generate_sqlite_fixtures(tmp_path):
+    fixtures = storq.generate_sqlite_fixtures(tmp_path / "fixtures")
+
+    assert Path(fixtures["healthy"]).exists()
+    assert Path(fixtures["truncated"]).exists()
+    assert Path(fixtures["malformed"]).exists()
+    assert Path(fixtures["wal"]).exists()
+    assert Path(fixtures["backup"]).exists()
+    assert (tmp_path / "fixtures" / "fixtures.json").exists()

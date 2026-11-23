@@ -29,10 +29,6 @@ functionality.
   reliability operations are available through Python and which are not.
 - [Safety and support boundaries](safety-and-limitations.md): data safety,
   simulation limits, optional dependencies, and known incomplete features.
-- [Repair/recovery implementation roadmap](../changes.md): proposed stages,
-  required safety properties, and acceptance criteria for future repair work.
-- [Implementation phases](../phase.md): detailed phase dependencies and
-  acceptance checks for managed SQLite access, backups, and recovery.
 - [Managed SQLite contract](managed-sqlite-contract.md): Phase 1 design
   decisions for connections, health checks, backups, and recovery boundaries.
 
