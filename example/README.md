@@ -27,9 +27,8 @@ The experimental Storq file and record examples are not transactional.
 | `example_12.py` | Read-only format, page and WAL diagnosis |
 | `example_13.py` | Explicit verified-backup restore into a distinct candidate |
 | `example_14.py` | Candidate verification and explicit rollback-safe promotion |
+| `example_15.py` | Deterministic disposable fault scenarios and forensic reports |
 
-These examples intentionally do not call Python APIs for page/WAL analysis,
-fault injection, crash simulation, recovery verification or forensics: those
-operations are not available through the installed Python SDK. Several
-workflow and test names are placeholders; see the [limitations
-guide](../docs/safety-and-limitations.md).
+Fault scenarios in `example_15.py` are controlled simulations on disposable
+copies. They do not prove physical power-loss behavior or intercept unrelated
+processes; see the [limitations guide](../docs/safety-and-limitations.md).

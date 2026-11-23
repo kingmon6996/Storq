@@ -9,10 +9,12 @@ reconstructed.
 
 - The Python SDK offers read-only, basic SQLite format inspection and
   experimental Storq-format file and record operations.
-- Python workload generation produces operation descriptions; it does not
-  execute SQL or simulate a database failure.
-- Python workflow names for page/WAL analysis, fault injection, crashes,
-  recovery, and forensics are not implemented end-to-end.
+- Python workload generation still produces operation descriptions, while
+  Phase 8 adds a caller-controlled disposable execution harness and
+  deterministic file-level fault simulations.
+- Python workflow names for crash simulation and general repair remain
+  unsupported; Phase 8 forensics explicitly does not claim physical
+  power-loss behavior.
 - C++ contains page and WAL analyzers, fault/crash components, and a recovery
   verification framework, but these are not exposed as complete Python
   recovery features.
@@ -72,7 +74,8 @@ exist before recovery is attempted:
 6. **Done (backup restore; salvage future):** restore verified backups to
    distinct candidates.
 7. **Done:** verify and explicitly promote recovered output.
-8. Add deterministic fault/crash testing and forensic evidence.
+8. **Done:** add deterministic disposable fault scenarios and forensic
+   evidence reports with sanitized traces and explicit limitations.
 9. Expose stable Python APIs and pass cross-platform test/release gates.
 
 ## Definition of done

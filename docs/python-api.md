@@ -211,6 +211,35 @@ page and WAL findings include severity, location, description, expected and
 observed values, and completeness status. It opens inspected files read-only
 and never repairs or changes the source.
 
+## Phase 8: reproducible fault scenarios and forensic evidence
+
+Use `FaultConfiguration` and `run_fault_scenario()` to exercise a workload
+against a disposable copy:
+
+```python
+report = storq.run_fault_scenario(
+    "source.sqlite",
+    "evidence",
+    [{"operation_id": "insert",
+      "sql": "INSERT INTO items(name) VALUES (?)",
+      "parameters": ("value",)}],
+    fault=storq.FaultConfiguration(
+        kind="corrupt", trigger_after=1, offset=100, length=1, seed=42
+    ),
+)
+print(report["reproducibility"])
+print(report["observed"]["diagnosis"])
+```
+
+Supported simulations are `none`, `truncate`, `corrupt`, and `interrupt`.
+Workloads use a caller-supplied `execution_adapter(connection, operation)` or
+the default adapter shown above. The source is copied into an isolated
+evidence workspace and is never the execution target. Reports include hashes,
+workload and fault identities, sanitized operation traces, diagnosis, and
+limitations. Parameters are omitted unless `include_sensitive=True`.
+These simulations do not intercept unrelated processes or prove physical
+power-loss durability, and observed facts are not presented as causal proof.
+
 ## Phase 6: restore a verified backup
 
 Restore planning and execution create a separate candidate:

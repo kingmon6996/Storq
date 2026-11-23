@@ -39,6 +39,7 @@ NativeWAL = getattr(_native, "NativeWAL", None)
 from .managed import ManagedSQLiteDatabase, open_database
 from .evidence import EvidenceWorkspace, create_evidence_workspace, file_sha256
 from .diagnosis import diagnose_database
+from .forensics import FaultConfiguration, run_fault_scenario
 
 # Workflow orchestration API
 from . import workflows
@@ -79,6 +80,7 @@ __all__ = [
     "open_database",
     "EvidenceWorkspace", "create_evidence_workspace", "file_sha256",
     "diagnose_database",
+    "FaultConfiguration", "run_fault_scenario",
     "TransactionOracle", "KeyDistribution", "SchedulingPolicy",
     "inspect_format",
     "scan_database_pages", "inspect_sqlite_wal",

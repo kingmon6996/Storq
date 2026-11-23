@@ -231,7 +231,7 @@ source only after verification. Local build passed 29 tests and example 14.
 candidate and backup generation; failed/incomplete checks block promotion;
 rollback to the previous file is documented and testable.
 
-## Phase 8 — Add reproducible fault testing and forensic evidence
+## Phase 8 — Add reproducible fault testing and forensic evidence [DONE]
 
 **Goal:** Test durability/recovery behavior only in controlled disposable
 environments and preserve enough evidence to reproduce results.
@@ -251,9 +251,18 @@ unrelated processes and cannot prove every physical power-loss outcome.
 
 **Depends on:** Phases 4, 5, 6, and 7.
 
+**Status:** Implemented as `FaultConfiguration` and
+`run_fault_scenario()`. Workloads run through a caller-controlled adapter
+against an isolated disposable copy. Deterministic truncate, byte-corruption,
+and interruption simulations record seed, workload/fault identities, hashes,
+operation traces, diagnosis, and an append-only evidence log. Sensitive
+parameters are omitted by default, source paths are never used as execution
+targets, and reports keep observations separate from inferred causes.
+
 **Acceptance checks:** the same snapshot/configuration can reproduce a run;
 fault tests cannot target production/source paths; reports preserve evidence
-and clearly distinguish observed facts from hypotheses.
+and clearly distinguish observed facts from hypotheses. The local build and
+focused suite passed after implementation.
 
 ## Phase 9 — Publish stable APIs and pass release gates
 

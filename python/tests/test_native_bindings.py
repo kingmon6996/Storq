@@ -317,3 +317,51 @@ def test_evidence_workspace_preserves_source_and_records_actions(tmp_path):
         connection.commit()
     result = evidence.verify()
     assert result["source_unchanged"] is False
+
+
+def test_fault_scenario_is_reproducible_and_preserves_source(tmp_path):
+    source = tmp_path / "source.sqlite"
+    with closing(sqlite3.connect(source)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+        connection.commit()
+
+    workload = [
+        {
+            "operation_id": "insert",
+            "sql": "INSERT INTO items(name) VALUES (?)",
+            "parameters": ("private-value",),
+        },
+    ]
+    fault = storq.FaultConfiguration(
+        kind="corrupt", trigger_after=1, offset=100, length=2, seed=19
+    )
+    before = file_sha256(source)
+    first = storq.run_fault_scenario(source, tmp_path / "evidence-1", workload,
+                                     fault=fault)
+    second = storq.run_fault_scenario(source, tmp_path / "evidence-2", workload,
+                                      fault=fault)
+
+    assert first["source_unchanged"] is True
+    assert file_sha256(source) == before
+    assert first["reproducibility"] == second["reproducibility"]
+    assert first["observed"]["fault"] == second["observed"]["fault"]
+    assert "parameters" not in first["observed"]["operations"][0]
+    assert Path(first["report"]).exists()
+    assert Path(first["evidence_manifest"]).exists()
+
+
+def test_fault_scenario_rejects_non_disposable_fault_target(tmp_path):
+    source = tmp_path / "source.sqlite"
+    with closing(sqlite3.connect(source)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+        connection.commit()
+
+    report = storq.run_fault_scenario(
+        source,
+        tmp_path / "evidence",
+        [{"operation_id": "read", "sql": "SELECT 1", "fetch": True}],
+        fault=storq.FaultConfiguration(kind="interrupt", trigger_after=1),
+    )
+    assert report["source_unchanged"] is True
+    assert report["observed"]["execution_errors"]
+    assert report["working_copy"] != str(source.resolve())
