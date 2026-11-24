@@ -341,9 +341,32 @@ void bind_adapters(module_& module) {
             if (!result) throw StorqException(result.error());
         })
         .def_property_readonly("is_open", &SQLiteConnection::is_open)
+        .def_property_readonly("in_transaction", &SQLiteConnection::in_transaction)
         .def_property_readonly("is_healthy", &SQLiteConnection::is_healthy)
         .def_property_readonly("health_error", &SQLiteConnection::health_error)
         .def("_mark_unhealthy", &SQLiteConnection::mark_unhealthy)
+        .def("_statement_is_read_only", [](SQLiteConnection& connection,
+                                            const std::string& sql) {
+            if (!connection.is_open()) {
+                throw StorqException(StorqError{
+                    ErrorCategory::Runtime, ErrorCode::InvalidState,
+                    "SQLite connection is closed.", {}});
+            }
+            sqlite3_stmt* statement = nullptr;
+            const int result = sqlite3_prepare_v2(
+                connection.handle(), sql.c_str(), -1, &statement, nullptr);
+            if (result != SQLITE_OK) {
+                if (statement) sqlite3_finalize(statement);
+                raise_sqlite_error(connection, result);
+            }
+            const bool read_only = !statement || sqlite3_stmt_readonly(statement);
+            const int finalize_result = statement
+                ? sqlite3_finalize(statement) : SQLITE_OK;
+            if (finalize_result != SQLITE_OK) {
+                raise_sqlite_error(connection, finalize_result);
+            }
+            return read_only;
+        })
         .def("metadata", [](SQLiteConnection& connection) {
             auto result = connection.metadata();
             if (!result) throw StorqException(result.error());

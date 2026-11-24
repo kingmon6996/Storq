@@ -14,6 +14,7 @@ public:
     Result<void> open() override;
     Result<void> close() override;
     bool is_open() const noexcept override;
+    bool in_transaction() const noexcept;
     DatabaseEngine engine() const noexcept override { return DatabaseEngine::SQLite; }
     Result<DatabaseMetadata> metadata() override;
     Result<void> synchronize() override;

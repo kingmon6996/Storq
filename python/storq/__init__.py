@@ -50,7 +50,10 @@ RecordManager = getattr(_native, "RecordManager", None)
 HashIndex = getattr(_native, "HashIndex", None)
 NativeWAL = getattr(_native, "NativeWAL", None)
 
-from .managed import ManagedSQLiteDatabase, open_database
+from .managed import (
+    ManagedSQLiteDatabase, RecoveryPointCreationError,
+    RecoveryPointPolicy, RecoveryPointRetentionError, open_database,
+)
 from .evidence import EvidenceWorkspace, create_evidence_workspace, file_sha256
 from .diagnosis import diagnose_database
 from .forensics import FaultConfiguration, run_fault_scenario
@@ -91,6 +94,8 @@ __all__ = [
     "DatabaseEngine", "AdapterState", "AdapterConfig",
     "DatabaseConnectionConfig", "WorkloadConfig", "TransactionGenerator",
     "SQLiteConnection", "SQLiteTransaction", "ManagedSQLiteDatabase",
+    "RecoveryPointPolicy", "RecoveryPointCreationError",
+    "RecoveryPointRetentionError",
     "SnapshotRequest", "SnapshotMetadata", "SQLiteSnapshot",
     "open_database",
     "EvidenceWorkspace", "create_evidence_workspace", "file_sha256",

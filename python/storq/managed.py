@@ -14,9 +14,11 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from hashlib import sha256
 import json
+import math
+import os
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -24,17 +26,191 @@ import sqlite3
 import uuid
 
 from . import _native
+from .evidence import file_sha256
+
+
+@dataclass(frozen=True)
+class RecoveryPointPolicy:
+    mode: str = "checkpoint"
+    backup_directory: str | Path | None = None
+    retain: int = 7
+    full_integrity: bool = False
+    interval_transactions: int | None = None
+    interval_seconds: float | None = None
+
+    def __post_init__(self):
+        if self.mode not in {"off", "transaction", "checkpoint", "interval"}:
+            raise ValueError(
+                "mode must be off, transaction, checkpoint, or interval"
+            )
+        if isinstance(self.retain, bool) or not isinstance(self.retain, int) \
+                or self.retain < 1:
+            raise ValueError("retain must be a positive integer")
+        if not isinstance(self.full_integrity, bool):
+            raise ValueError("full_integrity must be a bool")
+        if self.mode == "interval":
+            if self.interval_transactions is None \
+                    and self.interval_seconds is None:
+                raise ValueError(
+                    "interval mode requires an interval transaction or time threshold"
+                )
+            if self.interval_transactions is not None and (
+                isinstance(self.interval_transactions, bool)
+                or not isinstance(self.interval_transactions, int)
+                or self.interval_transactions < 1
+            ):
+                raise ValueError("interval_transactions must be a positive integer")
+            if self.interval_seconds is not None and (
+                isinstance(self.interval_seconds, bool)
+                or not isinstance(self.interval_seconds, (int, float))
+                or not math.isfinite(self.interval_seconds)
+                or self.interval_seconds <= 0
+            ):
+                raise ValueError("interval_seconds must be finite and positive")
+        elif self.interval_transactions is not None \
+                or self.interval_seconds is not None:
+            raise ValueError(
+                "interval thresholds are only valid when mode is interval"
+            )
+
+
+class RecoveryPointCreationError(RuntimeError):
+    """Report that a database commit succeeded but its checkpoint did not."""
+
+    def __init__(
+        self,
+        transaction_id: str,
+        cause: Exception,
+        *,
+        recovery_point_created: bool = False,
+        recovery_point: dict[str, Any] | None = None,
+    ):
+        outcome = (
+            "was created, but retention cleanup failed"
+            if recovery_point_created
+            else "could not be created"
+        )
+        super().__init__(
+            "The database transaction committed, but its recovery point "
+            f"{outcome}: {cause}"
+        )
+        self.transaction_id = transaction_id
+        self.transaction_committed = True
+        self.recovery_point_created = recovery_point_created
+        self.recovery_point = recovery_point
+        self.cause = cause
+
+
+class RecoveryPointRetentionError(RuntimeError):
+    """Report that a recovery point exists but old generations could not be pruned."""
+
+    def __init__(self, recovery_point: dict[str, Any], cause: OSError):
+        super().__init__(
+            "The recovery point was created, but retention cleanup failed: "
+            f"{cause}"
+        )
+        self.recovery_point = recovery_point
+        self.cause = cause
+
+
+class _ManagedSQLiteTransaction:
+    def __init__(self, database: ManagedSQLiteDatabase, transaction):
+        self._database = database
+        self._transaction = transaction
+
+    @property
+    def is_active(self) -> bool:
+        return self._transaction.is_active
+
+    def begin(self):
+        self._transaction.begin()
+        return self
+
+    def commit(self) -> None:
+        self._transaction.commit()
+        self._database._after_managed_commit()
+
+    def rollback(self) -> None:
+        self._transaction.rollback()
+
+    def execute(self, sql: str, *parameters: Any) -> None:
+        self._transaction.execute(sql, *parameters)
+
+    def fetchall(self, sql: str, *parameters: Any) -> list[list[Any]]:
+        return self._transaction.fetchall(sql, *parameters)
+
+    def fetchone(self, sql: str, *parameters: Any) -> list[Any] | None:
+        rows = self.fetchall(sql, *parameters)
+        return rows[0] if rows else None
+
+    def __enter__(self) -> _ManagedSQLiteTransaction:
+        self._transaction.__enter__()
+        return self
+
+    def __exit__(self, exception_type, exception, traceback) -> bool:
+        if not self._transaction.is_active:
+            return False
+        result = self._transaction.__exit__(
+            exception_type, exception, traceback
+        )
+        if exception_type is None:
+            self._database._after_managed_commit()
+        return result
+
+
+def _write_json_atomically(path: Path, value: dict[str, Any]) -> None:
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with temporary.open("x", encoding="utf-8") as file:
+            json.dump(value, file, indent=2, sort_keys=True)
+            file.flush()
+            os.fsync(file.fileno())
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _sidecar_inventory(database_path: Path) -> list[dict[str, Any]]:
+    inventory = []
+    for suffix in ("-wal", "-shm", "-journal"):
+        path = Path(str(database_path) + suffix)
+        item: dict[str, Any] = {
+            "suffix": suffix,
+            "path": str(path.resolve(strict=False)),
+        }
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            item["present"] = False
+        else:
+            item["present"] = path.is_file()
+            item["size"] = stat.st_size
+            item["modified_ns"] = stat.st_mtime_ns
+        inventory.append(item)
+    return inventory
+
+
+def _utc_datetime(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
 class ManagedSQLiteDatabase:
     """Own a Storq SQLite adapter and connection for a managed lifetime."""
 
     def __init__(self, path: str | Path, *, read_only: bool = False,
-                 timeout_ms: int = 5000):
+                 timeout_ms: int = 5000,
+                 recovery_points: RecoveryPointPolicy | None = None):
         if getattr(_native, "SQLiteAdapter", None) is None:
             raise RuntimeError("The Storq native SQLite adapter is unavailable")
         if not isinstance(timeout_ms, int) or timeout_ms < 1:
             raise ValueError("timeout_ms must be a positive integer")
+        if recovery_points is not None \
+                and not isinstance(recovery_points, RecoveryPointPolicy):
+            raise TypeError("recovery_points must be a RecoveryPointPolicy")
 
         path = Path(path)
         if not path.exists():
@@ -47,6 +223,16 @@ class ManagedSQLiteDatabase:
 
         self.path = path
         self.read_only = read_only
+        self.recovery_points = recovery_points or RecoveryPointPolicy()
+        if self.recovery_points.mode in {"transaction", "interval"} and (
+            not hasattr(_native.SQLiteConnection, "in_transaction")
+            or not hasattr(_native.SQLiteConnection, "_statement_is_read_only")
+        ):
+            raise RuntimeError(
+                "Automatic recovery-point policies require a rebuilt Storq native extension"
+            )
+        self._commits_since_recovery_point = 0
+        self._last_recovery_point_at = datetime.now(timezone.utc)
         self.adapter = _native.SQLiteAdapter()
         adapter_config = _native.AdapterConfig()
         adapter_config.database_path = str(path)
@@ -87,17 +273,78 @@ class ManagedSQLiteDatabase:
         return self.connection.health_error
 
     def execute(self, sql: str, *parameters: Any) -> None:
+        if self.recovery_points.mode not in {"transaction", "interval"}:
+            self.connection.execute(sql, *parameters)
+            return
+        outside_transaction = not self._in_transaction()
+        is_read_only = self.connection._statement_is_read_only(sql)
         self.connection.execute(sql, *parameters)
+        if outside_transaction and not is_read_only:
+            self._after_managed_commit()
 
     def fetchall(self, sql: str, *parameters: Any) -> list[list[Any]]:
-        return self.connection.fetchall(sql, *parameters)
+        if self.recovery_points.mode not in {"transaction", "interval"}:
+            return self.connection.fetchall(sql, *parameters)
+        outside_transaction = not self._in_transaction()
+        is_read_only = self.connection._statement_is_read_only(sql)
+        rows = self.connection.fetchall(sql, *parameters)
+        if outside_transaction and not is_read_only:
+            self._after_managed_commit()
+        return rows
 
     def fetchone(self, sql: str, *parameters: Any) -> list[Any] | None:
         rows = self.fetchall(sql, *parameters)
         return rows[0] if rows else None
 
+    def _in_transaction(self) -> bool:
+        return bool(getattr(self.connection, "in_transaction", False))
+
     def transaction(self):
-        return self.connection.transaction()
+        return _ManagedSQLiteTransaction(self, self.connection.transaction())
+
+    def _after_managed_commit(self) -> None:
+        policy = self.recovery_points
+        self._commits_since_recovery_point += 1
+        if policy.mode in {"off", "checkpoint"}:
+            return
+        if policy.mode == "transaction":
+            should_checkpoint = True
+        else:
+            elapsed = (
+                datetime.now(timezone.utc) - self._last_recovery_point_at
+            ).total_seconds()
+            should_checkpoint = (
+                policy.interval_transactions is not None
+                and self._commits_since_recovery_point
+                >= policy.interval_transactions
+            ) or (
+                policy.interval_seconds is not None
+                and elapsed >= policy.interval_seconds
+            )
+        if not should_checkpoint:
+            return
+
+        transaction_id = uuid.uuid4().hex
+        checkpoint = (
+            f"{policy.mode}-{self._commits_since_recovery_point:08d}"
+        )
+        try:
+            self.create_recovery_point(
+                checkpoint,
+                transaction_id=transaction_id,
+                backup_directory=policy.backup_directory,
+                retain=policy.retain,
+                full_integrity=policy.full_integrity,
+            )
+        except RecoveryPointRetentionError as error:
+            raise RecoveryPointCreationError(
+                transaction_id,
+                error,
+                recovery_point_created=True,
+                recovery_point=error.recovery_point,
+            ) from error
+        except Exception as error:
+            raise RecoveryPointCreationError(transaction_id, error) from error
 
     def metadata(self):
         return self.connection.metadata()
@@ -129,109 +376,250 @@ class ManagedSQLiteDatabase:
             )
         return rows
 
+    def create_recovery_point(
+        self,
+        checkpoint: str,
+        *,
+        transaction_id: str | None = None,
+        backup_directory: str | Path | None = None,
+        retain: int = 7,
+        full_integrity: bool = False,
+    ) -> dict[str, Any]:
+        if not isinstance(checkpoint, str) or not checkpoint.strip():
+            raise ValueError("checkpoint must be a non-empty string")
+        if len(checkpoint) > 256:
+            raise ValueError("checkpoint must be at most 256 characters")
+        if transaction_id is not None and (
+            not isinstance(transaction_id, str) or not transaction_id.strip()
+        ):
+            raise ValueError("transaction_id must be a non-empty string")
+        if not hasattr(self.connection, "in_transaction"):
+            raise RuntimeError(
+                "Named recovery points require a rebuilt Storq native extension"
+            )
+        if self.connection.in_transaction:
+            raise RuntimeError(
+                "Create recovery points only after the active transaction commits"
+            )
+        return self.create_backup(
+            backup_directory,
+            retain=retain,
+            full_integrity=full_integrity,
+            checkpoint=checkpoint,
+            transaction_id=transaction_id,
+        )
+
     def create_backup(self, backup_directory: str | Path | None = None,
                       *, retain: int = 7,
-                      full_integrity: bool = False) -> dict[str, Any]:
+                      full_integrity: bool = False,
+                      checkpoint: str | None = None,
+                      transaction_id: str | None = None) -> dict[str, Any]:
         if self.read_only:
             raise ValueError("A read-only connection cannot create a source backup")
-        if not isinstance(retain, int) or retain < 1:
+        if isinstance(retain, bool) or not isinstance(retain, int) or retain < 1:
             raise ValueError("retain must be a positive integer")
+        if not isinstance(full_integrity, bool):
+            raise ValueError("full_integrity must be a bool")
+        if checkpoint is not None and (
+            not isinstance(checkpoint, str)
+            or not checkpoint.strip()
+            or len(checkpoint) > 256
+        ):
+            raise ValueError("checkpoint must be a non-empty string of at most 256 characters")
+        if transaction_id is not None and (
+            not isinstance(transaction_id, str) or not transaction_id.strip()
+        ):
+            raise ValueError("transaction_id must be a non-empty string")
+        if not self.is_open:
+            raise RuntimeError("The managed SQLite connection is closed")
+        if self._in_transaction():
+            raise RuntimeError(
+                "Create backups only after the active transaction commits"
+            )
 
-        directory = Path(backup_directory) if backup_directory is not None \
+        directory = (
+            Path(backup_directory).expanduser()
+            if backup_directory is not None
             else self.path.with_name(self.path.name + ".storq-backups")
+        ).resolve(strict=False)
         directory.mkdir(parents=True, exist_ok=True)
         generation = uuid.uuid4().hex
         temporary = directory / f".{generation}.sqlite.tmp"
         backup = directory / f"{generation}.sqlite"
+        manifest_path = directory / f"{generation}.json"
 
         request = _native.SnapshotRequest()
-        request.source_database = str(self.path)
+        request.source_database = str(self.path.resolve())
         request.destination = str(temporary)
 
         snapshot = _native.SQLiteSnapshot()
         try:
+            journal_mode_rows = self.fetchone("PRAGMA journal_mode")
+            if not journal_mode_rows:
+                raise RuntimeError("Unable to determine SQLite journal mode")
+            journal_mode = str(journal_mode_rows[0]).lower()
+            if journal_mode in {"off", "memory"}:
+                raise RuntimeError(
+                    f"SQLite journal mode {journal_mode!r} is unsupported for verified recovery points"
+                )
+
             snapshot.create(request)
-            with closing(sqlite3.connect(f"file:{temporary}?mode=ro", uri=True)) as connection:
-                pragma = "PRAGMA integrity_check" if full_integrity else "PRAGMA quick_check"
+            with closing(sqlite3.connect(
+                f"{temporary.resolve().as_uri()}?mode=ro",
+                uri=True,
+            )) as connection:
+                pragma = (
+                    "PRAGMA integrity_check"
+                    if full_integrity else "PRAGMA quick_check"
+                )
                 rows = connection.execute(pragma).fetchall()
                 verified = len(rows) == 1 and str(rows[0][0]).lower() == "ok"
             if not verified:
                 raise RuntimeError("SQLite backup verification failed")
             temporary.replace(backup)
+
+            source_path = self.path.resolve()
+            source_stat = source_path.stat()
+            source_identity = {
+                "path": str(source_path),
+                "size": source_stat.st_size,
+                "modified_ns": source_stat.st_mtime_ns,
+                "device": source_stat.st_dev,
+                "inode": source_stat.st_ino,
+                "main_file_sha256": file_sha256(source_path),
+            }
+            backup_stat = backup.stat()
+            backup_hash = file_sha256(backup)
+            created_at = datetime.now(timezone.utc).isoformat()
+            manifest = {
+                "schema_version": 2,
+                "generation": generation,
+                "source": str(source_path),
+                "source_identity": source_identity,
+                "source_hash": source_identity["main_file_sha256"],
+                "source_size": source_stat.st_size,
+                "source_sidecars": _sidecar_inventory(source_path),
+                "backup": str(backup.resolve()),
+                "backup_inventory": {
+                    "path": str(backup.resolve()),
+                    "size": backup_stat.st_size,
+                    "sha256": backup_hash,
+                    "sidecars": [],
+                },
+                "backup_size": backup_stat.st_size,
+                "sha256": backup_hash,
+                "backup_sha256": backup_hash,
+                "created_at": created_at,
+                "journal_mode": journal_mode,
+                "sqlite_version": self.adapter.version,
+                "verification_runtime_sqlite_version": sqlite3.sqlite_version,
+                "verification": (
+                    "integrity_check" if full_integrity else "quick_check"
+                ),
+                "verification_status": "passed",
+                "recovery_point": {
+                    "checkpoint": checkpoint,
+                    "transaction_id": transaction_id,
+                    "highest_committed_transaction_sequence": None,
+                },
+                "storq_backup_method": "sqlite3_backup",
+                "verified": True,
+            }
+            _write_json_atomically(manifest_path, manifest)
         except BaseException:
             temporary.unlink(missing_ok=True)
-            if backup.exists():
-                backup.unlink(missing_ok=True)
+            backup.unlink(missing_ok=True)
+            manifest_path.unlink(missing_ok=True)
             raise
 
-        sha = sha256(backup.read_bytes()).hexdigest()
-        manifest = {
-            "schema_version": 1,
-            "generation": generation,
-            "source": str(self.path.resolve()),
-            "backup": str(backup.resolve()),
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "sqlite_version": sqlite3.sqlite_version,
-            "storq_backup_method": "sqlite3_backup",
-            "source_size": self.path.stat().st_size,
-            "backup_size": backup.stat().st_size,
-            "sha256": sha,
-            "verification": "integrity_check" if full_integrity else "quick_check",
-            "verified": True,
-        }
-        manifest_path = backup.with_suffix(".json")
-        manifest_path.write_text(
-            json.dumps(manifest, indent=2, sort_keys=True),
-            encoding="utf-8",
-        )
-
-        manifests = sorted(
-            (
-                path for path in directory.glob("*.json")
-                if path.is_file()
-            ),
-            key=lambda path: path.stat().st_mtime,
-            reverse=True,
-        )
-        verified_manifests = []
-        for path in manifests:
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-                if data.get("verified") is True:
-                    verified_manifests.append((path, data))
-            except (OSError, json.JSONDecodeError):
-                continue
-        for manifest_path_to_remove, data in verified_manifests[retain:]:
-            old_backup = Path(data.get("backup", ""))
-            if old_backup.parent.resolve() == directory.resolve() and old_backup.exists():
-                old_backup.unlink()
-            manifest_path_to_remove.unlink()
+        try:
+            self._prune_recovery_points(directory, retain)
+        except OSError as error:
+            raise RecoveryPointRetentionError(manifest, error) from error
+        self._commits_since_recovery_point = 0
+        self._last_recovery_point_at = datetime.now(timezone.utc)
 
         return manifest
 
-    def list_verified_backups(self, backup_directory: str | Path | None = None) \
-            -> list[dict[str, Any]]:
-        directory = Path(backup_directory) if backup_directory is not None \
-            else self.path.with_name(self.path.name + ".storq-backups")
+    def list_recovery_points(
+        self,
+        backup_directory: str | Path | None = None,
+    ) -> list[dict[str, Any]]:
+        return self.list_verified_backups(backup_directory)
+
+    def _verified_backup_entries(
+        self,
+        directory: Path,
+    ) -> list[tuple[Path, dict[str, Any]]]:
         if not directory.exists():
             return []
-        manifests = []
+        entries = []
+        source_path = self.path.resolve(strict=False)
+        resolved_directory = directory.resolve(strict=False)
         for path in directory.glob("*.json"):
+            if not path.is_file():
+                continue
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    continue
                 backup = Path(data.get("backup", ""))
-                expected_hash = data.get("sha256")
+                generation = data.get("generation")
+                created_at = data.get("created_at")
+                expected_hash = data.get("backup_sha256", data.get("sha256"))
+                backup_resolved = backup.resolve(strict=False)
+                managed_generation = (
+                    isinstance(generation, str)
+                    and len(generation) == 32
+                    and uuid.UUID(hex=generation).hex == generation
+                )
                 if (
                     data.get("verified") is True
+                    and data.get("source") is not None
+                    and Path(data["source"]).resolve(strict=False) == source_path
+                    and managed_generation
+                    and path.stem == generation
+                    and backup_resolved.parent == resolved_directory
+                    and backup_resolved.stem == generation
+                    and backup_resolved.suffix == ".sqlite"
+                    and isinstance(created_at, str)
+                    and isinstance(expected_hash, str)
                     and backup.exists()
                     and backup.is_file()
-                    and expected_hash
-                    and sha256(backup.read_bytes()).hexdigest() == expected_hash
+                    and file_sha256(backup) == expected_hash
                 ):
-                    manifests.append(data)
-            except (OSError, json.JSONDecodeError):
+                    _utc_datetime(created_at)
+                    entries.append((path, data))
+            except (OSError, json.JSONDecodeError, TypeError, ValueError):
                 continue
-        return sorted(manifests, key=lambda item: item["created_at"], reverse=True)
+        return sorted(
+            entries,
+            key=lambda entry: (
+                _utc_datetime(entry[1]["created_at"]),
+                entry[1]["generation"],
+            ),
+            reverse=True,
+        )
+
+    def list_verified_backups(self, backup_directory: str | Path | None = None) \
+            -> list[dict[str, Any]]:
+        directory = (
+            Path(backup_directory).expanduser()
+            if backup_directory is not None
+            else self.path.with_name(self.path.name + ".storq-backups")
+        ).resolve(strict=False)
+        return [
+            data for _, data in self._verified_backup_entries(directory)
+        ]
+
+    def _prune_recovery_points(self, directory: Path, retain: int) -> None:
+        verified = self._verified_backup_entries(directory)
+        for manifest_path, data in verified[retain:]:
+            backup = Path(data["backup"]).resolve(strict=False)
+            if backup.parent != directory.resolve(strict=False):
+                continue
+            backup.unlink()
+            manifest_path.unlink()
 
     def plan_restore(self, backup_directory: str | Path | None = None,
                      candidate: str | Path | None = None) -> dict[str, Any]:
@@ -319,7 +707,7 @@ class ManagedSQLiteDatabase:
             "selected_generation": plan["selected_generation"],
             "selected_created_at": plan["selected_created_at"],
             "potential_data_loss_seconds": plan["potential_data_loss_seconds"],
-            "candidate_sha256": sha256(candidate_path.read_bytes()).hexdigest(),
+            "candidate_sha256": file_sha256(candidate_path),
             "verification": "integrity_check" if full_integrity else "quick_check",
             "verified": True,
             "source_modified": False,
@@ -350,7 +738,7 @@ class ManagedSQLiteDatabase:
                 "candidate": str(candidate_path),
                 "integrity_check": "not_run",
                 "foreign_key_check": "not_run",
-                "source_hash": sha256(self.path.read_bytes()).hexdigest(),
+                "source_hash": file_sha256(self.path),
                 "candidate_hash": None,
                 "limitations": ["The recovered candidate does not exist."],
             }
@@ -390,8 +778,8 @@ class ManagedSQLiteDatabase:
             integrity_status = "failed"
             integrity_rows = [str(error)]
 
-        candidate_hash = sha256(candidate_path.read_bytes()).hexdigest()
-        source_hash = sha256(self.path.read_bytes()).hexdigest()
+        candidate_hash = file_sha256(candidate_path)
+        source_hash = file_sha256(self.path)
         status = "passed"
         limitations: list[str] = []
         if integrity_status != "passed":
@@ -530,7 +918,13 @@ class ManagedSQLiteDatabase:
         return manifest
 
 
-def open_database(path: str | Path, *, read_only: bool = False,
-                  timeout_ms: int = 5000) -> ManagedSQLiteDatabase:
+def open_database(
+    path: str | Path,
+    *,
+    read_only: bool = False,
+    timeout_ms: int = 5000,
+    recovery_points: RecoveryPointPolicy | None = None,
+) -> ManagedSQLiteDatabase:
     return ManagedSQLiteDatabase(path, read_only=read_only,
-                                 timeout_ms=timeout_ms)
+                                 timeout_ms=timeout_ms,
+                                 recovery_points=recovery_points)

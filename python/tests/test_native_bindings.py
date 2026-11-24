@@ -222,6 +222,149 @@ def test_managed_sqlite_verified_backup_generations(tmp_path):
         assert len(managed.list_verified_backups(backup_directory)) == 2
 
 
+def test_named_recovery_point_has_verified_inventory_and_transaction_fence(
+    tmp_path,
+):
+    database = tmp_path / "recovery-point.sqlite"
+    backup_directory = tmp_path / "recovery-points"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+
+    with storq.open_database(database) as managed:
+        with managed.transaction() as transaction:
+            transaction.execute("INSERT INTO items DEFAULT VALUES")
+            with pytest.raises(RuntimeError, match="after the active transaction"):
+                managed.create_recovery_point(
+                    "inside-transaction",
+                    backup_directory=backup_directory,
+                )
+
+        point = managed.create_recovery_point(
+            "after-first-commit",
+            transaction_id="commit-1",
+            backup_directory=backup_directory,
+        )
+
+        assert point["recovery_point"] == {
+            "checkpoint": "after-first-commit",
+            "transaction_id": "commit-1",
+            "highest_committed_transaction_sequence": None,
+        }
+        assert point["source_identity"]["path"] == str(database.resolve())
+        assert point["source_hash"] == point["source_identity"]["main_file_sha256"]
+        assert point["backup_inventory"]["sha256"] == point["backup_sha256"]
+        assert point["verification_status"] == "passed"
+        assert point["journal_mode"] in {"delete", "wal"}
+        assert {item["suffix"] for item in point["source_sidecars"]} == {
+            "-wal",
+            "-shm",
+            "-journal",
+        }
+        assert managed.list_recovery_points(backup_directory) == [point]
+
+
+def test_recovery_point_retention_is_per_source_database(tmp_path):
+    backup_directory = tmp_path / "shared-recovery-points"
+    databases = [tmp_path / "first.sqlite", tmp_path / "second.sqlite"]
+    for database in databases:
+        with closing(sqlite3.connect(database)) as connection:
+            connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+
+    with storq.open_database(databases[0]) as first:
+        first.create_recovery_point(
+            "first-1", backup_directory=backup_directory, retain=2
+        )
+    with storq.open_database(databases[1]) as second:
+        second.create_recovery_point(
+            "second-1", backup_directory=backup_directory, retain=2
+        )
+    with storq.open_database(databases[0]) as first:
+        first.create_recovery_point(
+            "first-2", backup_directory=backup_directory, retain=1
+        )
+        assert len(first.list_recovery_points(backup_directory)) == 1
+    with storq.open_database(databases[1]) as second:
+        assert len(second.list_recovery_points(backup_directory)) == 1
+
+
+def test_transaction_recovery_policy_checkpoints_only_after_commit(tmp_path):
+    database = tmp_path / "transaction-policy.sqlite"
+    backup_directory = tmp_path / "transaction-points"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+
+    policy = storq.RecoveryPointPolicy(
+        mode="transaction",
+        backup_directory=backup_directory,
+        retain=2,
+    )
+    with storq.open_database(database, recovery_points=policy) as managed:
+        with managed.transaction() as transaction:
+            transaction.execute("INSERT INTO items DEFAULT VALUES")
+
+        points = managed.list_recovery_points(backup_directory)
+        assert len(points) == 1
+        assert points[0]["recovery_point"]["checkpoint"].startswith(
+            "transaction-"
+        )
+        assert points[0]["recovery_point"]["transaction_id"]
+
+        managed.execute("INSERT INTO items DEFAULT VALUES")
+        assert len(managed.list_recovery_points(backup_directory)) == 2
+
+
+def test_interval_recovery_policy_uses_transaction_threshold(tmp_path):
+    database = tmp_path / "interval-policy.sqlite"
+    backup_directory = tmp_path / "interval-points"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+
+    policy = storq.RecoveryPointPolicy(
+        mode="interval",
+        backup_directory=backup_directory,
+        interval_transactions=2,
+    )
+    with storq.open_database(database, recovery_points=policy) as managed:
+        for _ in range(1):
+            with managed.transaction() as transaction:
+                transaction.execute("INSERT INTO items DEFAULT VALUES")
+        assert managed.list_recovery_points(backup_directory) == []
+
+        with managed.transaction() as transaction:
+            transaction.execute("INSERT INTO items DEFAULT VALUES")
+        assert len(managed.list_recovery_points(backup_directory)) == 1
+
+
+def test_automatic_checkpoint_failure_reports_committed_transaction(tmp_path):
+    database = tmp_path / "checkpoint-failure.sqlite"
+    invalid_directory = tmp_path / "not-a-directory"
+    invalid_directory.write_text("block directory creation", encoding="utf-8")
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+
+    policy = storq.RecoveryPointPolicy(
+        mode="transaction",
+        backup_directory=invalid_directory,
+    )
+    with storq.open_database(database, recovery_points=policy) as managed:
+        with pytest.raises(storq.RecoveryPointCreationError) as error:
+            with managed.transaction() as transaction:
+                transaction.execute("INSERT INTO items DEFAULT VALUES")
+
+        assert error.value.transaction_committed is True
+        assert error.value.transaction_id
+        assert managed.fetchone("SELECT COUNT(*) FROM items") == [1]
+
+
+def test_recovery_point_policy_validates_intervals():
+    with pytest.raises(ValueError):
+        storq.RecoveryPointPolicy(mode="interval")
+    with pytest.raises(ValueError):
+        storq.RecoveryPointPolicy(mode="interval", interval_transactions=0)
+    with pytest.raises(ValueError):
+        storq.RecoveryPointPolicy(retain=0)
+
+
 def test_verified_backup_restore_writes_distinct_candidate(tmp_path):
     database = tmp_path / "source.sqlite"
     backup_directory = tmp_path / "backups"

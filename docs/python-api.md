@@ -151,25 +151,57 @@ unhealthy and blocks later writes on it; reads remain available where SQLite
 allows them. A transaction-context commit failure attempts rollback if the
 transaction is still active, and both commit and rollback failures are surfaced.
 
-Phase 3 adds verified backup generations:
+Phase 2 adds named, verified recovery points and optional checkpoint policies:
 
 ```python
-with storq.open_database("example.sqlite") as database:
-    manifest = database.create_backup(
-        "./example-backups",
-        retain=7,
-        full_integrity=False,
-    )
-    print(manifest["generation"], manifest["verified"])
-    print(database.list_verified_backups("./example-backups"))
+policy = storq.RecoveryPointPolicy(
+    mode="transaction",
+    backup_directory="./example-backups",
+    retain=7,
+)
+
+with storq.open_database(
+    "example.sqlite",
+    recovery_points=policy,
+) as database:
+    with database.transaction() as transaction:
+        transaction.execute(
+            "INSERT INTO items(name) VALUES (?)",
+            "checkpointed",
+        )
+
+    points = database.list_recovery_points("./example-backups")
+    print(points[0]["generation"], points[0]["verified"])
 ```
 
-`create_backup()` uses SQLite's native online backup operation while the
-source connection is active. It writes a new generation, verifies it with
-`quick_check` or `integrity_check`, writes a JSON manifest, and retains only
-the configured number of verified generations. Failed/interrupted backups are
-removed and are never listed as verified. A backup is a recovery candidate,
-not an automatic restore or repair operation.
+The default `RecoveryPointPolicy(mode="checkpoint")` does not create points
+automatically. Call `database.create_recovery_point("before-migration")` to
+create a named point after the active transaction commits. `mode="transaction"`
+creates a point after every successful managed write or transaction commit;
+`mode="interval"` creates one after the configured transaction count or time
+threshold is reached (time thresholds are checked on commits, not by a
+background timer). `mode="off"` disables automatic point creation but keeps
+the explicit API available.
+
+Automatic point creation runs after the SQL transaction commits. If the
+checkpoint fails, `RecoveryPointCreationError` is raised with
+`transaction_committed=True`; the committed database transaction is not undone.
+Its `recovery_point_created` flag distinguishes a snapshot failure from a
+retention-cleanup failure, and includes the point manifest when the snapshot
+was created. Automatic policies can perform substantial I/O, especially
+transaction mode.
+
+Recovery points use SQLite's native online backup API, verify the output with
+`quick_check` or `integrity_check`, and publish a JSON manifest only after
+verification. The manifest records source identity, observed source hash,
+backup hash, journal mode, SQLite versions, verification method, and sidecar
+inventory. `backup_sha256` identifies the exact snapshot; `source_hash` is an
+observation of the main database file and is not a hash of the logical
+consistent snapshot when WAL is active. Retention applies only to verified
+generations for that source database and never removes the last verified point.
+
+`create_backup()` remains available for unnamed backup generations. A recovery
+point is a verified backup, not an automatic restore or repair operation.
 
 ## Evidence workspaces
 

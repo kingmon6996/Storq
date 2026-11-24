@@ -120,6 +120,11 @@ bool SQLiteConnection::is_open() const noexcept {
     return handle_ != nullptr;
 }
 
+bool SQLiteConnection::in_transaction() const noexcept {
+    std::lock_guard lock(mutex_);
+    return handle_ && sqlite3_get_autocommit(handle_) == 0;
+}
+
 bool SQLiteConnection::is_healthy() const noexcept {
     std::lock_guard lock(mutex_);
     return healthy_;
@@ -308,24 +313,58 @@ Result<void> SQLiteSnapshot::create(const SnapshotRequest& request) {
         std::filesystem::create_directories(request.destination.parent_path());
     std::error_code ec;
     std::filesystem::remove(request.destination, ec);
+    if (ec) {
+        return sqlite_error(ErrorCode::IoError,
+                            "Unable to clear snapshot destination: " + ec.message());
+    }
     sqlite3* source = nullptr;
     sqlite3* destination = nullptr;
-    if (sqlite3_open_v2(request.source_database.string().c_str(), &source, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK ||
-        sqlite3_open(request.destination.string().c_str(), &destination) != SQLITE_OK) {
-        std::string message = source ? sqlite3_errmsg(source) : "Unable to open snapshot destination.";
+    int open_result = sqlite3_open_v2(
+        request.source_database.string().c_str(), &source, SQLITE_OPEN_READONLY, nullptr);
+    if (open_result != SQLITE_OK) {
+        std::string message = source ? sqlite3_errmsg(source)
+                                     : sqlite3_errstr(open_result);
+        if (source) sqlite3_close(source);
+        return sqlite_error(ErrorCode::IoError, message);
+    }
+    open_result = sqlite3_open(request.destination.string().c_str(), &destination);
+    if (open_result != SQLITE_OK) {
+        std::string message = destination ? sqlite3_errmsg(destination)
+                                          : sqlite3_errstr(open_result);
         if (source) sqlite3_close(source);
         if (destination) sqlite3_close(destination);
         return sqlite_error(ErrorCode::IoError, message);
     }
     sqlite3_backup* backup = sqlite3_backup_init(destination, "main", source, "main");
-    if (!backup || sqlite3_backup_step(backup, -1) != SQLITE_DONE || sqlite3_backup_finish(backup) != SQLITE_OK) {
+    if (!backup) {
         std::string message = sqlite3_errmsg(destination);
         sqlite3_close(destination);
         sqlite3_close(source);
+        std::filesystem::remove(request.destination, ec);
         return sqlite_error(ErrorCode::IoError, "SQLite backup failed: " + message);
     }
-    sqlite3_close(destination);
-    sqlite3_close(source);
+    const int step_result = sqlite3_backup_step(backup, -1);
+    const std::string step_message = sqlite3_errmsg(destination);
+    const int finish_result = sqlite3_backup_finish(backup);
+    if (step_result != SQLITE_DONE || finish_result != SQLITE_OK) {
+        std::string message = step_result != SQLITE_DONE
+            ? step_message : sqlite3_errmsg(destination);
+        const int destination_close_result = sqlite3_close(destination);
+        const int source_close_result = sqlite3_close(source);
+        std::filesystem::remove(request.destination, ec);
+        if (ec) message += "; unable to remove incomplete snapshot: " + ec.message();
+        if (destination_close_result != SQLITE_OK || source_close_result != SQLITE_OK)
+            message += "; unable to close a SQLite backup connection";
+        return sqlite_error(ErrorCode::IoError, "SQLite backup failed: " + message);
+    }
+    const int destination_close_result = sqlite3_close(destination);
+    const int source_close_result = sqlite3_close(source);
+    if (destination_close_result != SQLITE_OK || source_close_result != SQLITE_OK) {
+        std::string message = "Unable to close SQLite backup connections.";
+        std::filesystem::remove(request.destination, ec);
+        if (ec) message += " Unable to remove snapshot: " + ec.message();
+        return sqlite_error(ErrorCode::IoError, message);
+    }
     metadata_ = {std::filesystem::path("snapshot").filename().string(),
                  request.source_database, request.destination, std::chrono::system_clock::now(),
                  DatabaseEngine::SQLite, true, std::filesystem::file_size(request.destination),

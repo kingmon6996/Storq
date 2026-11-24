@@ -1,11 +1,11 @@
 # Managed SQLite Contract (Phase 1)
 
 This document records the managed SQLite design contract.
-The implementation now includes the initial `open_database()` connection
-surface. Phase 3 now implements generation-based online backups and verified
-backup listing. Phase 4 adds isolated evidence workspaces and SHA-256
-source/evidence verification. Automatic recovery and candidate promotion remain
-future phases.
+The implementation includes the initial `open_database()` connection
+surface and generation-based online backups. Phase 2 adds named recovery
+points, verified manifests, per-source retention, and opt-in checkpoint
+policies. Evidence workspaces and SHA-256 source/evidence verification are
+available. Automatic replay and recovery promotion remain future phases.
 
 ## Scope and compatibility
 
@@ -91,6 +91,18 @@ future phases.
   SQLite/Storq versions, source/backup sizes, backup method, and verification
   result. Backup storage location, permissions, and retention of potentially
   sensitive data are caller-visible configuration.
+- Retention applies per source database and only to generations whose manifest,
+  backup path, and backup hash verify. Publish a manifest only after the
+  snapshot passes its configured check. Failed attempts must remove their
+  temporary and unpublished artifacts.
+- A named recovery point is created only outside a managed transaction. The
+  manifest records the caller's checkpoint label or transaction ID when
+  supplied. A source-file hash is observational metadata; the backup hash
+  identifies the exact consistent snapshot, including data captured from WAL.
+- Automatic point policies are opt-in. `checkpoint` is the default;
+  `transaction` and `interval` may create frequent snapshots and consume
+  substantial I/O and storage. Time-based interval thresholds are evaluated
+  after a managed commit, not by a background timer.
 
 ## Recovery and promotion boundary
 
