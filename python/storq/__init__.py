@@ -63,7 +63,12 @@ from .managed import (
 )
 from .evidence import EvidenceWorkspace, create_evidence_workspace, file_sha256
 from .diagnosis import diagnose_database
-from .forensics import FaultConfiguration, run_fault_scenario
+from .forensics import (
+    FaultConfiguration,
+    RecoveryCertificationConfiguration,
+    run_fault_scenario,
+    run_recovery_certification,
+)
 from .fixtures import generate_sqlite_fixtures
 
 # Workflow orchestration API
@@ -114,7 +119,8 @@ __all__ = [
     "open_database",
     "EvidenceWorkspace", "create_evidence_workspace", "file_sha256",
     "diagnose_database",
-    "FaultConfiguration", "run_fault_scenario",
+    "FaultConfiguration", "RecoveryCertificationConfiguration",
+    "run_fault_scenario", "run_recovery_certification",
     "generate_sqlite_fixtures",
     "TransactionOracle", "KeyDistribution", "SchedulingPolicy",
     "inspect_format",

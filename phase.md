@@ -493,6 +493,13 @@ Exit criteria:
 
 ## Phase 10: Fault, crash, and recovery certification
 
+Status: reusable disposable fault scenarios and repeatable recovery
+certification reports are implemented. The harness exports scenario/iteration
+seeds, source hashes, execution observations, diagnosis findings, and
+limitations. It never modifies the original source or performs automatic
+promotion. Full production fault certification remains an external process
+requirement.
+
 Test recovery in controlled environments before recommending it for production.
 
 Deliver:

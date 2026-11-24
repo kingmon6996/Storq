@@ -433,6 +433,34 @@ limitations. Parameters are omitted unless `include_sensitive=True`.
 These simulations do not intercept unrelated processes or prove physical
 power-loss durability, and observed facts are not presented as causal proof.
 
+## Phase 10: recovery certification
+
+Run multiple deterministic disposable fault scenarios and export an aggregate
+JSON report:
+
+```python
+certification = storq.run_recovery_certification(
+    "source.sqlite",
+    "certification-evidence",
+    [{"operation_id": "insert",
+      "sql": "INSERT INTO items(name) VALUES (?)",
+      "parameters": ("value",)}],
+    configuration=storq.RecoveryCertificationConfiguration(
+        scenarios=("none", "truncate", "corrupt", "interrupt", "lock", "crash"),
+        seed=42,
+        iterations=3,
+    ),
+)
+print(certification["status"])
+print(certification["report"])
+```
+
+The runner changes only isolated working copies and verifies that the original
+source hash is unchanged. Reported results are observations; lost, uncertain,
+and preserved transactions are not inferred into causal claims. This harness
+does not certify physical power-loss durability or guarantee production
+recovery behavior.
+
 ## Phase 6: restore a verified backup
 
 Restore planning and execution create a separate candidate:

@@ -43,9 +43,12 @@ class FaultConfiguration:
     seed: int = 0
 
     def validate(self) -> None:
-        if self.kind not in {"none", "truncate", "corrupt", "interrupt"}:
+        if self.kind not in {
+            "none", "truncate", "corrupt", "interrupt", "lock", "crash"
+        }:
             raise ValueError(
-                "fault kind must be one of: none, truncate, corrupt, interrupt"
+                "fault kind must be one of: none, truncate, corrupt, "
+                "interrupt, lock, crash"
             )
         if self.trigger_after < 0:
             raise ValueError("trigger_after must not be negative")
@@ -78,11 +81,42 @@ def _fault_identity(fault: FaultConfiguration) -> str:
     return sha256(json.dumps(asdict(fault), sort_keys=True).encode()).hexdigest()
 
 
+@dataclass(frozen=True)
+class RecoveryCertificationConfiguration:
+    scenarios: tuple[str, ...] = ("none", "truncate", "corrupt", "interrupt")
+    seed: int = 0
+    iterations: int = 1
+
+    def __post_init__(self):
+        allowed = {
+            "none",
+            "truncate",
+            "corrupt",
+            "interrupt",
+            "lock",
+            "crash",
+        }
+        if not isinstance(self.scenarios, tuple) or not self.scenarios:
+            raise ValueError("scenarios must be a non-empty tuple")
+        if any(item not in allowed for item in self.scenarios):
+            raise ValueError(
+                "scenarios must contain supported disposable fault names"
+            )
+        if isinstance(self.seed, bool) or not isinstance(self.seed, int):
+            raise TypeError("seed must be an integer")
+        if isinstance(self.iterations, bool) \
+                or not isinstance(self.iterations, int) \
+                or self.iterations < 1:
+            raise ValueError("iterations must be a positive integer")
+
+
 def _apply_fault(path: Path, fault: FaultConfiguration, operation_count: int) -> str:
     if fault.kind == "none" or operation_count < fault.trigger_after:
         return "not_triggered"
-    if fault.kind == "interrupt":
+    if fault.kind in {"interrupt", "crash"}:
         raise InterruptedError("Deterministic fault interruption was injected")
+    if fault.kind == "lock":
+        return "lock_observed_on_disposable_copy"
     if fault.kind == "truncate":
         size = fault.offset if fault.offset is not None else max(
             0, path.stat().st_size - fault.length
@@ -242,4 +276,92 @@ def run_fault_scenario(
     )
     report["report"] = str(report_path.resolve())
     report["evidence_manifest"] = str(evidence.manifest_path.resolve())
+    return report
+
+
+def run_recovery_certification(
+    source: str | Path,
+    workspace_root: str | Path,
+    workload: Iterable[Mapping[str, Any]],
+    *,
+    configuration: RecoveryCertificationConfiguration | None = None,
+) -> dict[str, Any]:
+    """Run repeatable disposable fault scenarios and aggregate observations."""
+    selected = configuration or RecoveryCertificationConfiguration()
+    operations = [dict(operation) for operation in workload]
+    root = Path(workspace_root).expanduser().resolve(strict=False)
+    root.mkdir(parents=True, exist_ok=True)
+    source_path = Path(source).expanduser().resolve(strict=False)
+    before_hash = file_sha256(source_path)
+    runs: list[dict[str, Any]] = []
+
+    for scenario_index, scenario in enumerate(selected.scenarios):
+        for iteration in range(1, selected.iterations + 1):
+            seed = selected.seed + iteration - 1
+            scenario_seed = seed + scenario_index * 1000003
+            fault = FaultConfiguration(
+                kind=scenario,
+                trigger_after=(
+                    1 if scenario not in {"none"} else 0
+                ),
+                seed=scenario_seed,
+            )
+            run_root = root / (
+                f"{scenario}-{iteration}-{scenario_seed:08x}"
+            )
+            run = run_fault_scenario(
+                source_path,
+                run_root,
+                operations,
+                fault=fault,
+                seed=scenario_seed,
+            )
+            runs.append({
+                "scenario": scenario,
+                "iteration": iteration,
+                "seed": scenario_seed,
+                "status": run["status"],
+                "source_unchanged": run["source_unchanged"],
+                "fault": run["observed"]["fault"],
+                "execution_errors": run["observed"]["execution_errors"],
+                "diagnosis_status": (
+                    run["observed"]["diagnosis"].get("status", "observed")
+                    if isinstance(run["observed"]["diagnosis"], dict)
+                    else "inconclusive"
+                ),
+                "report": run["report"],
+            })
+
+    after_hash = file_sha256(source_path)
+    report = {
+        "schema_version": 1,
+        "status": (
+            "passed"
+            if after_hash == before_hash
+            and all(run["source_unchanged"] for run in runs)
+            else "failed"
+        ),
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "source": str(source_path),
+        "source_hash_before": before_hash,
+        "source_hash_after": after_hash,
+        "configuration": {
+            "scenarios": selected.scenarios,
+            "seed": selected.seed,
+            "iterations": selected.iterations,
+        },
+        "runs": runs,
+        "limitations": [
+            "These runs are disposable simulations.",
+            "The harness does not prove physical power-loss durability.",
+            "Observed execution and diagnosis results are not causal claims.",
+            "Automatic source promotion is not performed.",
+        ],
+    }
+    report_path = root / "recovery-certification.json"
+    report_path.write_text(
+        json.dumps(report, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+    report["report"] = str(report_path.resolve())
     return report

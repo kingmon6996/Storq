@@ -1225,6 +1225,57 @@ def test_fault_scenario_is_reproducible_and_preserves_source(tmp_path):
     assert Path(first["evidence_manifest"]).exists()
 
 
+def test_recovery_certification_exports_repeatable_disposable_runs(tmp_path):
+    source = tmp_path / "certification.sqlite"
+    with closing(sqlite3.connect(source)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+        connection.commit()
+    before = file_sha256(source)
+    workload = [{
+        "operation_id": "insert",
+        "sql": "INSERT INTO items DEFAULT VALUES",
+    }]
+    configuration = storq.RecoveryCertificationConfiguration(
+        scenarios=("none", "corrupt", "interrupt"),
+        seed=42,
+        iterations=2,
+    )
+    first = storq.run_recovery_certification(
+        source,
+        tmp_path / "certification-1",
+        workload,
+        configuration=configuration,
+    )
+    second = storq.run_recovery_certification(
+        source,
+        tmp_path / "certification-2",
+        workload,
+        configuration=configuration,
+    )
+
+    assert len(first["runs"]) == 6
+    assert first["source_hash_before"] == before
+    assert first["source_hash_after"] == before
+    assert all(run["source_unchanged"] for run in first["runs"])
+    assert [
+        (run["scenario"], run["iteration"], run["fault"], run["seed"])
+        for run in first["runs"]
+    ] == [
+        (run["scenario"], run["iteration"], run["fault"], run["seed"])
+        for run in second["runs"]
+    ]
+    assert Path(first["report"]).is_file()
+
+    with pytest.raises(ValueError):
+        storq.RecoveryCertificationConfiguration(
+            scenarios=(),
+        )
+    with pytest.raises(ValueError):
+        storq.RecoveryCertificationConfiguration(
+            scenarios=("unknown",),
+        )
+
+
 def test_fault_scenario_rejects_non_disposable_fault_target(tmp_path):
     source = tmp_path / "source.sqlite"
     with closing(sqlite3.connect(source)) as connection:

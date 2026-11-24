@@ -219,6 +219,11 @@ future phases.
   report must have `status="passed"` before promotion; inconclusive or failed
   reports block promotion. Reports distinguish observations from limitations
   and do not claim reconstruction or semantic correctness.
+- Phase 10 provides `run_recovery_certification()` for repeatable disposable
+  fault runs. It exports deterministic scenario identities and source hashes,
+  preserves the original source, and does not perform automatic promotion.
+  Certification results are observations, not physical durability or
+  production-recovery guarantees.
 
 ## Phase 1 decision summary
 
