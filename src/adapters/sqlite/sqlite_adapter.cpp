@@ -125,6 +125,11 @@ bool SQLiteConnection::in_transaction() const noexcept {
     return handle_ && sqlite3_get_autocommit(handle_) == 0;
 }
 
+int SQLiteConnection::changes() const noexcept {
+    std::lock_guard lock(mutex_);
+    return handle_ ? sqlite3_changes(handle_) : 0;
+}
+
 bool SQLiteConnection::is_healthy() const noexcept {
     std::lock_guard lock(mutex_);
     return healthy_;

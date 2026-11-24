@@ -14,16 +14,156 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import copy
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import json
 import math
 import os
 from contextlib import closing
 from pathlib import Path
-from typing import Any
 import sqlite3
 import uuid
+from typing import Any, Callable
+
+
+@dataclass(frozen=True)
+class ManagedOperationRecord:
+    sequence: int
+    transaction_id: str
+    category: str
+    timestamp: str
+    affected_rows: int | None
+    commit_state: str
+    parameters: tuple[Any, ...] | None = None
+    error_category: str | None = None
+    error: str | None = None
+    outcome_uncertain: bool = False
+
+
+@dataclass(frozen=True)
+class ManagedTransactionRecord:
+    transaction_id: str
+    started_at: str
+    completed_at: str | None
+    status: str
+    operation_sequences: tuple[int, ...]
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class ManagedHealthPolicy:
+    mode: str = "none"
+    invariants: tuple[Callable[[ManagedSQLiteDatabase], bool | None], ...] = ()
+    health_check: Callable[[ManagedSQLiteDatabase], bool | None] | None = None
+    include_parameters: bool = False
+    history_limit: int = 1000
+
+    def __post_init__(self):
+        if self.mode not in {"none", "quick", "integrity", "custom"}:
+            raise ValueError(
+                "mode must be none, quick, integrity, or custom"
+            )
+        if not isinstance(self.invariants, tuple) or not all(
+            callable(invariant) for invariant in self.invariants
+        ):
+            raise ValueError("invariants must be a tuple of callables")
+        if self.mode == "custom" and not callable(self.health_check):
+            raise ValueError(
+                "custom mode requires a health_check callable"
+            )
+        if self.mode != "custom" and self.health_check is not None:
+            raise ValueError(
+                "health_check is only valid when mode is custom"
+            )
+        if self.health_check is not None and not callable(self.health_check):
+            raise ValueError("health_check must be callable")
+        if not isinstance(self.include_parameters, bool):
+            raise ValueError("include_parameters must be a bool")
+        if isinstance(self.history_limit, bool) or not isinstance(
+            self.history_limit, int
+        ) or self.history_limit < 1:
+            raise ValueError("history_limit must be a positive integer")
+
+
+class ManagedInvariantError(RuntimeError):
+    def __init__(self, transaction_id: str):
+        super().__init__(
+            "A managed transaction was rolled back because an application "
+            "invariant failed"
+        )
+        self.transaction_id = transaction_id
+        self.transaction_committed = False
+
+
+class PostCommitHealthCheckError(RuntimeError):
+    def __init__(
+        self,
+        transaction_id: str,
+        check: str,
+        findings: Any,
+        cause: Exception | None = None,
+    ):
+        super().__init__(
+            f"The database transaction committed, but its {check} health "
+            f"check failed: {cause if cause is not None else findings}"
+        )
+        self.transaction_id = transaction_id
+        self.transaction_committed = True
+        self.check = check
+        self.findings = findings
+        self.cause = cause
+
+
+def _sql_category(sql: str) -> str:
+    if not isinstance(sql, str):
+        return "unknown"
+    remaining = sql.lstrip()
+    while remaining.startswith("--") or remaining.startswith("/*"):
+        if remaining.startswith("--"):
+            newline = remaining.find("\n")
+            if newline < 0:
+                return "unknown"
+            remaining = remaining[newline + 1:].lstrip()
+        else:
+            end_comment = remaining.find("*/", 2)
+            if end_comment < 0:
+                return "unknown"
+            remaining = remaining[end_comment + 2:].lstrip()
+    end = 0
+    while end < len(remaining) and (
+        remaining[end].isalpha() or remaining[end] == "_"
+    ):
+        end += 1
+    keyword = remaining[:end].upper()
+    if keyword in {"INSERT", "UPDATE", "DELETE", "REPLACE"}:
+        return "write"
+    if keyword in {"CREATE", "ALTER", "DROP", "REINDEX", "VACUUM"}:
+        return "schema"
+    if keyword in {"SELECT", "VALUES", "EXPLAIN"}:
+        return "read"
+    if keyword == "PRAGMA":
+        return "pragma"
+    if keyword in {"BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE"}:
+        return "transaction"
+    return keyword.lower() if keyword else "unknown"
+
+
+def _error_category(error: Exception) -> tuple[str, bool]:
+    message = str(error).lower()
+    if "database is locked" in message or "locked" in message:
+        return "sqlite_locked", False
+    if "database is busy" in message or "busy" in message:
+        return "sqlite_busy", False
+    if "disk i/o" in message or "i/o error" in message:
+        return "sqlite_io", True
+    if "malformed" in message or "corrupt" in message or "not a database" in message:
+        return "sqlite_corruption", True
+    if "database or disk is full" in message or "disk is full" in message:
+        return "sqlite_full", True
+    if "constraint failed" in message:
+        return "sqlite_constraint", False
+    return "sqlite_or_application_error", False
 
 from . import _native
 from .evidence import file_sha256
@@ -117,6 +257,7 @@ class _ManagedSQLiteTransaction:
     def __init__(self, database: ManagedSQLiteDatabase, transaction):
         self._database = database
         self._transaction = transaction
+        self._transaction_id: str | None = None
 
     @property
     def is_active(self) -> bool:
@@ -124,38 +265,89 @@ class _ManagedSQLiteTransaction:
 
     def begin(self):
         self._transaction.begin()
+        self._transaction_id = self._database._begin_managed_transaction()
         return self
 
     def commit(self) -> None:
-        self._transaction.commit()
-        self._database._after_managed_commit()
+        if self._transaction_id is None:
+            raise RuntimeError("The managed transaction has not begun")
+        self._database._run_invariants(
+            self._transaction_id, self._transaction
+        )
+        try:
+            self._transaction.commit()
+        except Exception as error:
+            transaction_id = self._transaction_id
+            if self._transaction.is_active:
+                try:
+                    self._transaction.rollback()
+                except Exception as rollback_error:
+                    self._database._finish_managed_transaction(
+                        transaction_id,
+                        "uncertain",
+                        f"{error}; rollback failed: {rollback_error}",
+                    )
+                    raise
+                self._database._finish_managed_transaction(
+                    transaction_id, "rolled_back", str(error)
+                )
+            else:
+                _, uncertain = _error_category(error)
+                self._database._finish_managed_transaction(
+                    transaction_id,
+                    "uncertain" if uncertain or not self._database.is_healthy
+                    else "failed",
+                    str(error),
+                )
+            raise
+
+        transaction_id = self._transaction_id
+        self._database._finish_managed_transaction(
+            transaction_id, "committed"
+        )
+        self._database._after_managed_commit(transaction_id)
 
     def rollback(self) -> None:
-        self._transaction.rollback()
+        if self._transaction_id is None:
+            self._transaction.rollback()
+            return
+        transaction_id = self._transaction_id
+        try:
+            self._transaction.rollback()
+        except Exception as error:
+            self._database._finish_managed_transaction(
+                transaction_id, "uncertain", str(error)
+            )
+            raise
+        self._database._finish_managed_transaction(
+            transaction_id, "rolled_back"
+        )
 
     def execute(self, sql: str, *parameters: Any) -> None:
-        self._transaction.execute(sql, *parameters)
+        self._database._execute_statement(
+            self._transaction.execute, sql, parameters
+        )
 
     def fetchall(self, sql: str, *parameters: Any) -> list[list[Any]]:
-        return self._transaction.fetchall(sql, *parameters)
+        return self._database._execute_statement(
+            self._transaction.fetchall, sql, parameters
+        )
 
     def fetchone(self, sql: str, *parameters: Any) -> list[Any] | None:
         rows = self.fetchall(sql, *parameters)
         return rows[0] if rows else None
 
     def __enter__(self) -> _ManagedSQLiteTransaction:
-        self._transaction.__enter__()
-        return self
+        return self.begin()
 
     def __exit__(self, exception_type, exception, traceback) -> bool:
         if not self._transaction.is_active:
             return False
-        result = self._transaction.__exit__(
-            exception_type, exception, traceback
-        )
         if exception_type is None:
-            self._database._after_managed_commit()
-        return result
+            self.commit()
+        else:
+            self.rollback()
+        return False
 
 
 def _write_json_atomically(path: Path, value: dict[str, Any]) -> None:
@@ -203,7 +395,8 @@ class ManagedSQLiteDatabase:
 
     def __init__(self, path: str | Path, *, read_only: bool = False,
                  timeout_ms: int = 5000,
-                 recovery_points: RecoveryPointPolicy | None = None):
+                 recovery_points: RecoveryPointPolicy | None = None,
+                 health_policy: ManagedHealthPolicy | None = None):
         if getattr(_native, "SQLiteAdapter", None) is None:
             raise RuntimeError("The Storq native SQLite adapter is unavailable")
         if not isinstance(timeout_ms, int) or timeout_ms < 1:
@@ -211,6 +404,9 @@ class ManagedSQLiteDatabase:
         if recovery_points is not None \
                 and not isinstance(recovery_points, RecoveryPointPolicy):
             raise TypeError("recovery_points must be a RecoveryPointPolicy")
+        if health_policy is not None \
+                and not isinstance(health_policy, ManagedHealthPolicy):
+            raise TypeError("health_policy must be a ManagedHealthPolicy")
 
         path = Path(path)
         if not path.exists():
@@ -224,6 +420,19 @@ class ManagedSQLiteDatabase:
         self.path = path
         self.read_only = read_only
         self.recovery_points = recovery_points or RecoveryPointPolicy()
+        self.health_policy = health_policy or ManagedHealthPolicy()
+        if self.health_policy.mode != "none" and (
+            not hasattr(_native.SQLiteConnection, "is_healthy")
+            or not hasattr(_native.SQLiteConnection, "_mark_unhealthy")
+        ):
+            raise RuntimeError(
+                "Automatic managed health policies require a rebuilt Storq native extension"
+            )
+        self._operation_records: list[ManagedOperationRecord] = []
+        self._transaction_records: list[ManagedTransactionRecord] = []
+        self._next_operation_sequence = 1
+        self._active_transaction_id: str | None = None
+        self._running_health_callback = False
         if self.recovery_points.mode in {"transaction", "interval"} and (
             not hasattr(_native.SQLiteConnection, "in_transaction")
             or not hasattr(_native.SQLiteConnection, "_statement_is_read_only")
@@ -266,31 +475,35 @@ class ManagedSQLiteDatabase:
 
     @property
     def is_healthy(self) -> bool:
-        return self.connection.is_healthy
+        return bool(getattr(self.connection, "is_healthy", True))
 
     @property
     def health_error(self) -> str:
-        return self.connection.health_error
+        return str(getattr(self.connection, "health_error", ""))
+
+    @property
+    def operation_history(self) -> tuple[ManagedOperationRecord, ...]:
+        return tuple(self._operation_records)
+
+    @property
+    def transaction_history(self) -> tuple[ManagedTransactionRecord, ...]:
+        return tuple(self._transaction_records)
 
     def execute(self, sql: str, *parameters: Any) -> None:
-        if self.recovery_points.mode not in {"transaction", "interval"}:
-            self.connection.execute(sql, *parameters)
-            return
-        outside_transaction = not self._in_transaction()
-        is_read_only = self.connection._statement_is_read_only(sql)
-        self.connection.execute(sql, *parameters)
-        if outside_transaction and not is_read_only:
-            self._after_managed_commit()
+        self._run_managed_statement(
+            self.connection.execute,
+            lambda transaction: transaction.execute,
+            sql,
+            parameters,
+        )
 
     def fetchall(self, sql: str, *parameters: Any) -> list[list[Any]]:
-        if self.recovery_points.mode not in {"transaction", "interval"}:
-            return self.connection.fetchall(sql, *parameters)
-        outside_transaction = not self._in_transaction()
-        is_read_only = self.connection._statement_is_read_only(sql)
-        rows = self.connection.fetchall(sql, *parameters)
-        if outside_transaction and not is_read_only:
-            self._after_managed_commit()
-        return rows
+        return self._run_managed_statement(
+            self.connection.fetchall,
+            lambda transaction: transaction.fetchall,
+            sql,
+            parameters,
+        )
 
     def fetchone(self, sql: str, *parameters: Any) -> list[Any] | None:
         rows = self.fetchall(sql, *parameters)
@@ -302,7 +515,293 @@ class ManagedSQLiteDatabase:
     def transaction(self):
         return _ManagedSQLiteTransaction(self, self.connection.transaction())
 
-    def _after_managed_commit(self) -> None:
+    def _run_managed_statement(
+        self, execute, transaction_execute, sql: str,
+        parameters: tuple[Any, ...],
+    ):
+        category = _sql_category(sql)
+        if (
+            self._active_transaction_id is None
+            and self.health_policy.invariants
+            and not self.read_only
+            and self._needs_invariant_transaction(sql, category)
+        ):
+            transaction = self.transaction()
+            with transaction:
+                return self._execute_statement(
+                    transaction_execute(transaction._transaction),
+                    sql,
+                    parameters,
+                )
+        return self._execute_statement(execute, sql, parameters)
+
+    def _needs_invariant_transaction(self, sql: str, category: str) -> bool:
+        if category in {"write", "schema"}:
+            return True
+        if category not in {"with", "pragma"}:
+            return False
+        statement_is_read_only = getattr(
+            self.connection, "_statement_is_read_only", None
+        )
+        if not callable(statement_is_read_only):
+            return False
+        try:
+            return not statement_is_read_only(sql)
+        except ValueError:
+            return False
+
+    def _execute_statement(self, execute, sql: str, parameters: tuple[Any, ...]):
+        category = _sql_category(sql)
+        transaction_id = self._active_transaction_id or uuid.uuid4().hex
+        was_in_managed_transaction = self._active_transaction_id is not None
+        if self._running_health_callback and self._is_mutating_statement(
+            sql, category
+        ):
+            raise RuntimeError(
+                "Post-commit health callbacks must not modify the database"
+            )
+
+        sequence = self._next_operation_sequence
+        self._next_operation_sequence += 1
+        record = ManagedOperationRecord(
+            sequence=sequence,
+            transaction_id=transaction_id,
+            category=category,
+            timestamp=datetime.now(timezone.utc).isoformat(),
+            affected_rows=None,
+            commit_state="pending" if was_in_managed_transaction else "running",
+            parameters=(
+                copy.deepcopy(parameters)
+                if self.health_policy.include_parameters else None
+            ),
+        )
+        if not was_in_managed_transaction:
+            self._transaction_records.append(
+                ManagedTransactionRecord(
+                    transaction_id=transaction_id,
+                    started_at=record.timestamp,
+                    completed_at=None,
+                    status="active",
+                    operation_sequences=(),
+                )
+            )
+        self._operation_records.append(record)
+        self._trim_history()
+        self._append_transaction_operation(transaction_id, sequence)
+
+        try:
+            result = execute(sql, *parameters)
+        except Exception as error:
+            error_category, uncertain = _error_category(error)
+            outcome_uncertain = uncertain or not self.is_healthy
+            self._replace_operation(
+                sequence,
+                commit_state="uncertain" if outcome_uncertain
+                else "failed",
+                error_category=error_category,
+                error=str(error),
+                outcome_uncertain=outcome_uncertain,
+            )
+            if not was_in_managed_transaction:
+                self._finish_managed_transaction(
+                    transaction_id,
+                    "uncertain" if outcome_uncertain else "failed",
+                    str(error),
+                )
+            raise
+
+        affected_rows = None
+        changes = getattr(self.connection, "_changes", None)
+        if category == "write" and callable(changes):
+            affected_rows = changes()
+        mutating = self._is_mutating_statement(sql, category)
+        self._replace_operation(
+            sequence,
+            commit_state=(
+                "pending"
+                if was_in_managed_transaction
+                else "committed"
+            ),
+            affected_rows=affected_rows,
+        )
+
+        if not was_in_managed_transaction:
+            self._finish_managed_transaction(transaction_id, "committed")
+        if (
+            not was_in_managed_transaction
+            and mutating
+            and (
+                self.health_policy.mode != "none"
+                or self.recovery_points.mode in {"transaction", "interval"}
+            )
+        ):
+            self._after_managed_commit(transaction_id)
+        return result
+
+    def _is_mutating_statement(self, sql: str, category: str) -> bool:
+        statement_is_read_only = getattr(
+            self.connection, "_statement_is_read_only", None
+        )
+        if callable(statement_is_read_only):
+            return not statement_is_read_only(sql)
+        return category in {"write", "schema"}
+
+    def _trim_history(self) -> None:
+        limit = self.health_policy.history_limit
+        if len(self._operation_records) > limit:
+            del self._operation_records[:-limit]
+        if len(self._transaction_records) > limit:
+            del self._transaction_records[:-limit]
+
+    def _replace_operation(self, sequence: int, **changes) -> None:
+        for index in range(len(self._operation_records) - 1, -1, -1):
+            if self._operation_records[index].sequence == sequence:
+                self._operation_records[index] = replace(
+                    self._operation_records[index], **changes
+                )
+                return
+
+    def _append_transaction_operation(
+        self, transaction_id: str, sequence: int
+    ) -> None:
+        for index in range(len(self._transaction_records) - 1, -1, -1):
+            record = self._transaction_records[index]
+            if record.transaction_id == transaction_id:
+                self._transaction_records[index] = replace(
+                    record,
+                    operation_sequences=(
+                        *record.operation_sequences,
+                        sequence,
+                    )[-self.health_policy.history_limit:],
+                )
+                self._trim_history()
+                return
+
+    def _begin_managed_transaction(self) -> str:
+        if self._active_transaction_id is not None:
+            raise RuntimeError("A managed transaction is already active")
+        transaction_id = uuid.uuid4().hex
+        self._active_transaction_id = transaction_id
+        self._transaction_records.append(
+            ManagedTransactionRecord(
+                transaction_id=transaction_id,
+                started_at=datetime.now(timezone.utc).isoformat(),
+                completed_at=None,
+                status="active",
+                operation_sequences=(),
+            )
+        )
+        self._trim_history()
+        return transaction_id
+
+    def _finish_managed_transaction(
+        self,
+        transaction_id: str,
+        status: str,
+        error: str | None = None,
+    ) -> None:
+        for index in range(len(self._transaction_records) - 1, -1, -1):
+            record = self._transaction_records[index]
+            if record.transaction_id != transaction_id:
+                continue
+            self._transaction_records[index] = replace(
+                record,
+                completed_at=datetime.now(timezone.utc).isoformat(),
+                status=status,
+                error=error,
+            )
+            break
+        for index, record in enumerate(self._operation_records):
+            if record.transaction_id == transaction_id \
+                    and record.commit_state == "pending":
+                self._operation_records[index] = replace(
+                    record, commit_state=status
+                )
+        if self._active_transaction_id == transaction_id:
+            self._active_transaction_id = None
+
+    def _run_invariants(self, transaction_id: str, transaction) -> None:
+        for invariant in self.health_policy.invariants:
+            try:
+                result = invariant(self)
+            except Exception:
+                self._rollback_after_invariant_failure(
+                    transaction_id, transaction
+                )
+                raise
+            if result is False:
+                self._rollback_after_invariant_failure(
+                    transaction_id, transaction
+                )
+                raise ManagedInvariantError(transaction_id)
+            if result is not None and result is not True:
+                self._rollback_after_invariant_failure(
+                    transaction_id, transaction
+                )
+                raise TypeError(
+                    "Application invariants must return True, False, or None"
+                )
+
+    def _rollback_after_invariant_failure(
+        self, transaction_id: str, transaction
+    ) -> None:
+        try:
+            transaction.rollback()
+        except Exception as error:
+            self._finish_managed_transaction(
+                transaction_id, "uncertain", str(error)
+            )
+            raise
+        self._finish_managed_transaction(transaction_id, "rolled_back")
+
+    def _run_post_commit_health_check(self, transaction_id: str) -> None:
+        policy = self.health_policy
+        if policy.mode == "none":
+            return
+
+        check_name = policy.mode
+        try:
+            if policy.mode == "quick":
+                findings: Any = self.quick_check()
+                passed = findings == ["ok"]
+            elif policy.mode == "integrity":
+                findings = self.integrity_check()
+                passed = findings == ["ok"]
+            else:
+                self._running_health_callback = True
+                try:
+                    health_check = policy.health_check
+                    if health_check is None:
+                        raise RuntimeError(
+                            "Custom health policy has no health_check callable"
+                        )
+                    findings = health_check(self)
+                finally:
+                    self._running_health_callback = False
+                if findings not in (None, True, False):
+                    raise TypeError(
+                        "A custom health_check must return True, False, or None"
+                    )
+                passed = findings is not False
+        except Exception as error:
+            self._running_health_callback = False
+            self.connection._mark_unhealthy(
+                f"Post-commit {check_name} health check failed: {error}"
+            )
+            raise PostCommitHealthCheckError(
+                transaction_id, check_name, None, error
+            ) from error
+
+        if not passed:
+            self.connection._mark_unhealthy(
+                f"Post-commit {check_name} health check reported: {findings}"
+            )
+            raise PostCommitHealthCheckError(
+                transaction_id, check_name, findings
+            )
+
+    def _after_managed_commit(self, transaction_id: str) -> None:
+        self._run_post_commit_health_check(transaction_id)
         policy = self.recovery_points
         self._commits_since_recovery_point += 1
         if policy.mode in {"off", "checkpoint"}:
@@ -324,7 +823,6 @@ class ManagedSQLiteDatabase:
         if not should_checkpoint:
             return
 
-        transaction_id = uuid.uuid4().hex
         checkpoint = (
             f"{policy.mode}-{self._commits_since_recovery_point:08d}"
         )
@@ -924,7 +1422,9 @@ def open_database(
     read_only: bool = False,
     timeout_ms: int = 5000,
     recovery_points: RecoveryPointPolicy | None = None,
+    health_policy: ManagedHealthPolicy | None = None,
 ) -> ManagedSQLiteDatabase:
     return ManagedSQLiteDatabase(path, read_only=read_only,
                                  timeout_ms=timeout_ms,
-                                 recovery_points=recovery_points)
+                                 recovery_points=recovery_points,
+                                 health_policy=health_policy)

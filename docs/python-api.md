@@ -144,12 +144,50 @@ with storq.open_database("example.sqlite") as database:
 implicitly. Positional parameters and named `:name`, `@name`, or `$name`
 parameters are bound safely. The `read_only=True` option rejects mutations.
 `quick_check()` and `integrity_check()` provide explicit SQLite health checks;
-they are not run automatically after every commit.
+they are not run after every commit unless a `ManagedHealthPolicy` opts in.
 Managed connections expose `is_healthy` and `health_error`. A failed health
 check or SQLite error that makes an outcome uncertain marks that connection
 unhealthy and blocks later writes on it; reads remain available where SQLite
 allows them. A transaction-context commit failure attempts rollback if the
 transaction is still active, and both commit and rollback failures are surfaced.
+
+Phase 3 adds bounded in-memory operation/transaction history, pre-commit
+application invariants, and optional post-commit health checks:
+
+```python
+health = storq.ManagedHealthPolicy(
+    mode="quick",  # "none", "quick", "integrity", or "custom"
+    invariants=(lambda database: database.fetchone(
+        "SELECT COUNT(*) FROM items"
+    )[0] >= 0,),
+    include_parameters=False,
+)
+
+with storq.open_database("example.sqlite", health_policy=health) as database:
+    with database.transaction() as transaction:
+        transaction.execute("INSERT INTO items(name) VALUES (?)", "checked")
+
+    print(database.transaction_history[-1].status)
+    print(database.operation_history[-1].commit_state)
+```
+
+Invariants run before a managed transaction commits. Return `True` or `None`
+to accept it; return `False` or raise to reject and roll back. Direct managed
+write statements are wrapped in a transaction when invariants are configured.
+`quick` and `integrity` run the corresponding SQLite check after successful
+commits. `custom` requires a read-only `health_check(database)` callback that
+returns `True` or `None` when healthy and `False` otherwise. A failed
+post-commit check raises `PostCommitHealthCheckError` with
+`transaction_committed=True`; the committed transaction is not undone.
+
+`operation_history` and `transaction_history` are bounded, in-memory diagnostics
+(default limit 1000), not durable audit logs or a replay journal. Records
+include sequence, transaction ID, SQL category, outcome, and affected-row count
+when the native extension provides it. SQL parameters are omitted by default;
+`include_parameters=True` may retain sensitive values and should be enabled
+only when appropriate. SQLite busy, locked, I/O, and corruption errors are
+classified in operation records; uncertain outcomes remain distinct from
+confirmed failures.
 
 Phase 2 adds named, verified recovery points and optional checkpoint policies:
 

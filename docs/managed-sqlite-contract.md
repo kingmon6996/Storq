@@ -1,11 +1,13 @@
-# Managed SQLite Contract (Phase 1)
+# Managed SQLite Contract (Phases 1-3)
 
 This document records the managed SQLite design contract.
 The implementation includes the initial `open_database()` connection
 surface and generation-based online backups. Phase 2 adds named recovery
 points, verified manifests, per-source retention, and opt-in checkpoint
-policies. Evidence workspaces and SHA-256 source/evidence verification are
-available. Automatic replay and recovery promotion remain future phases.
+policies. Phase 3 adds bounded in-memory operation history, pre-commit
+invariants, and opt-in post-commit health checks. Evidence workspaces and
+SHA-256 source/evidence verification are available. Durable replay and
+automatic recovery remain future phases.
 
 ## Scope and compatibility
 
@@ -55,6 +57,12 @@ available. Automatic replay and recovery promotion remain future phases.
   database consistency. Optional application invariants may be evaluated at
   commit, but cannot replace constraints or verify arbitrary application
   semantics automatically.
+- Managed operation and transaction histories are bounded, in-memory
+  diagnostics, not durable audit or replay records. SQL parameters are omitted
+  by default; enabling parameter capture may retain secrets.
+- Application invariants run before managed transaction commit. Returning
+  `False` or raising rejects the commit and triggers rollback. Direct managed
+  writes are wrapped in a transaction when invariant hooks are configured.
 
 ## Health checks and write protection
 
@@ -71,6 +79,15 @@ available. Automatic replay and recovery promotion remain future phases.
   preserve the diagnostic result. Reopening or restoring requires a separate
   explicit action; a passing check must not automatically clear prior
   corruption evidence.
+- The default commit health policy is `none`. `quick` and `integrity` run their
+  respective SQLite check after successful managed commits; `custom` invokes a
+  caller-provided, read-only health callback. Any failed post-commit check
+  reports that the SQL transaction already committed and marks the connection
+  unhealthy. A post-commit check is not a durability guarantee.
+- Operation records capture a sequence, transaction ID, SQL category,
+  timestamp, commit state, and affected-row count when available. They classify
+  observed busy, locked, I/O, and corruption errors, but are not persisted and
+  do not enable transaction replay.
 
 ## Backup policy
 

@@ -21,6 +21,7 @@ public:
     Result<void> execute(const std::string& sql) override;
     Result<std::shared_ptr<IDatabaseTransaction>> transaction() override;
     sqlite3* handle() noexcept { return handle_; }
+    int changes() const noexcept;
     bool is_healthy() const noexcept;
     std::string health_error() const;
     void mark_unhealthy(std::string message);

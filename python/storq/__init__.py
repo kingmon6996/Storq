@@ -51,7 +51,9 @@ HashIndex = getattr(_native, "HashIndex", None)
 NativeWAL = getattr(_native, "NativeWAL", None)
 
 from .managed import (
-    ManagedSQLiteDatabase, RecoveryPointCreationError,
+    ManagedHealthPolicy, ManagedInvariantError, ManagedOperationRecord,
+    ManagedSQLiteDatabase, ManagedTransactionRecord,
+    PostCommitHealthCheckError, RecoveryPointCreationError,
     RecoveryPointPolicy, RecoveryPointRetentionError, open_database,
 )
 from .evidence import EvidenceWorkspace, create_evidence_workspace, file_sha256
@@ -94,6 +96,8 @@ __all__ = [
     "DatabaseEngine", "AdapterState", "AdapterConfig",
     "DatabaseConnectionConfig", "WorkloadConfig", "TransactionGenerator",
     "SQLiteConnection", "SQLiteTransaction", "ManagedSQLiteDatabase",
+    "ManagedHealthPolicy", "ManagedInvariantError", "ManagedOperationRecord",
+    "ManagedTransactionRecord", "PostCommitHealthCheckError",
     "RecoveryPointPolicy", "RecoveryPointCreationError",
     "RecoveryPointRetentionError",
     "SnapshotRequest", "SnapshotMetadata", "SQLiteSnapshot",

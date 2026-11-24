@@ -344,6 +344,7 @@ void bind_adapters(module_& module) {
         .def_property_readonly("in_transaction", &SQLiteConnection::in_transaction)
         .def_property_readonly("is_healthy", &SQLiteConnection::is_healthy)
         .def_property_readonly("health_error", &SQLiteConnection::health_error)
+        .def("_changes", &SQLiteConnection::changes)
         .def("_mark_unhealthy", &SQLiteConnection::mark_unhealthy)
         .def("_statement_is_read_only", [](SQLiteConnection& connection,
                                             const std::string& sql) {

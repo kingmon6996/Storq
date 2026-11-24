@@ -156,6 +156,156 @@ def test_managed_sqlite_failed_commit_rolls_back_without_poisoning_connection(
         assert managed.fetchone("SELECT COUNT(*) FROM child") == [0]
 
 
+def test_managed_operation_history_tracks_statement_and_transaction_outcomes(
+    tmp_path,
+):
+    database = tmp_path / "operation-history.sqlite"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+
+    with storq.open_database(
+        database,
+        health_policy=storq.ManagedHealthPolicy(include_parameters=True),
+    ) as managed:
+        with managed.transaction() as transaction:
+            transaction.execute(
+                "INSERT INTO items(name) VALUES (?)", "tracked"
+            )
+            transaction.fetchall("SELECT name FROM items")
+
+        assert len(managed.transaction_history) == 1
+        completed = managed.transaction_history[0]
+        assert completed.status == "committed"
+        assert len(completed.operation_sequences) == 2
+        insert, select = managed.operation_history
+        assert insert.sequence < select.sequence
+        assert insert.transaction_id == select.transaction_id
+        assert insert.category == "write"
+        assert insert.commit_state == "committed"
+        assert insert.parameters == ("tracked",)
+        if hasattr(managed.connection, "_changes"):
+            assert insert.affected_rows == 1
+        else:
+            assert insert.affected_rows is None
+        assert select.category == "read"
+        assert select.commit_state == "committed"
+        assert select.parameters == ()
+
+
+def test_managed_operation_history_redacts_parameters_by_default(tmp_path):
+    database = tmp_path / "redacted-history.sqlite"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE items (value TEXT)")
+
+    with storq.open_database(database) as managed:
+        managed.execute("INSERT INTO items(value) VALUES (?)", "private")
+
+        record = managed.operation_history[0]
+        assert record.parameters is None
+        assert record.commit_state == "committed"
+        assert record.error is None
+
+
+def test_managed_histories_obey_configured_limit(tmp_path):
+    database = tmp_path / "limited-history.sqlite"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+
+    policy = storq.ManagedHealthPolicy(history_limit=2)
+    with storq.open_database(database, health_policy=policy) as managed:
+        with managed.transaction() as transaction:
+            for _ in range(3):
+                transaction.execute("INSERT INTO items DEFAULT VALUES")
+
+        assert [record.sequence for record in managed.operation_history] == [2, 3]
+        assert managed.transaction_history[0].operation_sequences == (2, 3)
+
+
+def test_operation_history_distinguishes_constraint_failure(tmp_path):
+    database = tmp_path / "constraint-history.sqlite"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+        connection.execute("INSERT INTO items(id) VALUES (1)")
+        connection.commit()
+
+    with storq.open_database(database) as managed:
+        with pytest.raises((ValueError, storq._native.StorqNativeError)):
+            managed.execute("INSERT INTO items(id) VALUES (1)")
+
+        record = managed.operation_history[-1]
+        assert record.error_category == "sqlite_constraint"
+        assert record.commit_state == "failed"
+        assert record.outcome_uncertain is False
+        assert managed.transaction_history[-1].status == "failed"
+
+
+def test_failed_invariant_rolls_back_managed_transaction(tmp_path):
+    database = tmp_path / "invariant.sqlite"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+
+    policy = storq.ManagedHealthPolicy(invariants=(lambda database: False,))
+    with storq.open_database(database, health_policy=policy) as managed:
+        with pytest.raises(storq.ManagedInvariantError) as error:
+            with managed.transaction() as transaction:
+                transaction.execute("INSERT INTO items DEFAULT VALUES")
+
+        assert error.value.transaction_committed is False
+        assert managed.fetchone("SELECT COUNT(*) FROM items") == [0]
+        assert managed.transaction_history[0].status == "rolled_back"
+        assert managed.operation_history[0].commit_state == "rolled_back"
+
+        with pytest.raises(storq.ManagedInvariantError):
+            managed.execute("INSERT INTO items DEFAULT VALUES")
+        assert managed.fetchone("SELECT COUNT(*) FROM items") == [0]
+        assert managed.transaction_history[-2].status == "rolled_back"
+
+
+def test_post_commit_quick_check_runs_after_managed_write(tmp_path):
+    database = tmp_path / "post-commit-health.sqlite"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+
+    with storq.open_database(
+        database,
+        health_policy=storq.ManagedHealthPolicy(mode="quick"),
+    ) as managed:
+        managed.execute("INSERT INTO items DEFAULT VALUES")
+
+        assert managed.is_healthy
+        assert managed.fetchone("SELECT COUNT(*) FROM items") == [1]
+        assert managed.operation_history[0].commit_state == "committed"
+
+
+def test_failed_custom_post_commit_check_reports_committed_write(tmp_path):
+    database = tmp_path / "failed-post-commit-health.sqlite"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+
+    policy = storq.ManagedHealthPolicy(
+        mode="custom",
+        health_check=lambda database: False,
+    )
+    with storq.open_database(database, health_policy=policy) as managed:
+        with pytest.raises(storq.PostCommitHealthCheckError) as error:
+            managed.execute("INSERT INTO items DEFAULT VALUES")
+
+        assert error.value.transaction_committed is True
+        assert error.value.check == "custom"
+        assert not managed.is_healthy
+        with pytest.raises(storq._native.StorqNativeError, match="unhealthy"):
+            managed.execute("INSERT INTO items DEFAULT VALUES")
+        assert managed.fetchone("SELECT COUNT(*) FROM items") == [1]
+
+
+def test_managed_health_policy_rejects_ignored_health_callbacks():
+    with pytest.raises(ValueError, match="only valid"):
+        storq.ManagedHealthPolicy(
+            mode="quick",
+            health_check=lambda database: True,
+        )
+
+
 def test_read_only_database_diagnosis(tmp_path):
     database = tmp_path / "diagnosis.sqlite"
     with closing(sqlite3.connect(database)) as connection:
