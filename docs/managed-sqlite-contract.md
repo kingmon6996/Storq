@@ -1,13 +1,14 @@
-# Managed SQLite Contract (Phases 1-3)
+# Managed SQLite Contract (Phases 1-4)
 
 This document records the managed SQLite design contract.
 The implementation includes the initial `open_database()` connection
 surface and generation-based online backups. Phase 2 adds named recovery
 points, verified manifests, per-source retention, and opt-in checkpoint
 policies. Phase 3 adds bounded in-memory operation history, pre-commit
-invariants, and opt-in post-commit health checks. Evidence workspaces and
-SHA-256 source/evidence verification are available. Durable replay and
-automatic recovery remain future phases.
+invariants, and opt-in post-commit health checks. Phase 4 adds an opt-in,
+separate append-only transaction journal, a strict replay subset, and a
+candidate replay cursor. Automatic corruption detection and recovery remain
+future phases.
 
 ## Scope and compatibility
 
@@ -89,6 +90,40 @@ automatic recovery remain future phases.
   observed busy, locked, I/O, and corruption errors, but are not persisted and
   do not enable transaction replay.
 
+## Durable journal and replay boundary
+
+- Journaling is opt-in through `open_database(..., transaction_journal=...)`.
+  The journal path must be separate from the protected database. One managed
+  writer holds an exclusive lock; other managed writers using that journal are
+  rejected.
+- Journal records are append-only JSONL with a sequence and SHA-256 checksum
+  chain. Records are flushed with `fsync` before proceeding. POSIX journal and
+  lock files are restricted to owner-only permissions; Windows relies on the
+  parent directory's access-control policy.
+- A transaction intent and each replayable statement with its bound values are
+  recorded before SQLite executes them. The committed or rolled-back decision
+  is recorded after SQLite reports its outcome. SQLite and the journal are
+  separate resources and cannot be committed atomically together. A failure to
+  make a decision durable is surfaced as unacknowledged/uncertain and fences
+  further journaled writes.
+- An unresolved intent, uncertain decision, malformed/torn record, checksum
+  failure, or sequence gap blocks journal writes and replay. The wrapper does
+  not guess whether an unresolved SQLite commit took effect.
+- Replay supports only a strict subset of deterministic `SELECT`, `INSERT`,
+  `UPDATE`, and `DELETE` SQL and scalar bound values. Unsupported syntax,
+  unsafe schema features, nondeterministic functions, triggers, and external
+  side effects are not replayed. SQL and parameter values are stored in
+  cleartext; checksums are not cryptographic authentication.
+- Replay is explicit and targets an existing candidate distinct from the
+  source. A reserved cursor table records progress atomically with replayed
+  transactions, so rerunning replay can resume safely. Replay does not itself
+  verify or promote the candidate, and cannot protect writes made outside the
+  managed connection.
+- Journal retention, compaction, encryption, key management, and arbitrary-SQL
+  replay are not implemented. The journal therefore grows without bound and
+  may contain sensitive application data; deployments must protect and manage
+  its storage externally.
+
 ## Backup policy
 
 - Backups are explicit or scheduled only when the caller configures a backup
@@ -142,4 +177,6 @@ The initial target is a thread/process-owned, file-backed SQLite connection
 with explicit transactions, bound parameters, rollback and WAL journal-mode
 support, opt-in/scheduled generation-based backups, and no per-commit full
 integrity scan. Recovery begins with verified-backup restore to a separate
-candidate; salvage and promotion remain explicit, later phases.
+candidate; salvage and automatic recovery remain later phases. Phase 4 replay
+is explicit, limited to its documented SQL subset, and does not recover or
+promote a damaged database on its own.

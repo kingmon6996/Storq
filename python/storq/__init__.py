@@ -51,10 +51,14 @@ HashIndex = getattr(_native, "HashIndex", None)
 NativeWAL = getattr(_native, "NativeWAL", None)
 
 from .managed import (
+    IdempotencyKeyConflictError, JournalCorruptionError, JournalDecisionError,
+    JournalIncompleteError, JournalInUseError, JournalReplayError,
+    JournalTransactionAbortedError, JournalUnsupportedSQLError,
     ManagedHealthPolicy, ManagedInvariantError, ManagedOperationRecord,
     ManagedSQLiteDatabase, ManagedTransactionRecord,
     PostCommitHealthCheckError, RecoveryPointCreationError,
-    RecoveryPointPolicy, RecoveryPointRetentionError, open_database,
+    RecoveryPointPolicy, RecoveryPointRetentionError,
+    TransactionJournalError, open_database,
 )
 from .evidence import EvidenceWorkspace, create_evidence_workspace, file_sha256
 from .diagnosis import diagnose_database
@@ -98,6 +102,10 @@ __all__ = [
     "SQLiteConnection", "SQLiteTransaction", "ManagedSQLiteDatabase",
     "ManagedHealthPolicy", "ManagedInvariantError", "ManagedOperationRecord",
     "ManagedTransactionRecord", "PostCommitHealthCheckError",
+    "TransactionJournalError", "JournalCorruptionError",
+    "JournalIncompleteError", "JournalInUseError", "JournalDecisionError",
+    "JournalReplayError", "JournalUnsupportedSQLError",
+    "JournalTransactionAbortedError", "IdempotencyKeyConflictError",
     "RecoveryPointPolicy", "RecoveryPointCreationError",
     "RecoveryPointRetentionError",
     "SnapshotRequest", "SnapshotMetadata", "SQLiteSnapshot",

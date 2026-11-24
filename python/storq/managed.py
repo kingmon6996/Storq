@@ -14,16 +14,19 @@
 
 from __future__ import annotations
 
+import base64
 import copy
-from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import math
 import os
-from contextlib import closing
-from pathlib import Path
+import re
 import sqlite3
 import uuid
+from contextlib import closing
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable
 
 
@@ -115,6 +118,539 @@ class PostCommitHealthCheckError(RuntimeError):
         self.cause = cause
 
 
+class TransactionJournalError(RuntimeError):
+    pass
+
+
+class JournalCorruptionError(TransactionJournalError):
+    pass
+
+
+class JournalIncompleteError(TransactionJournalError):
+    pass
+
+
+class JournalInUseError(TransactionJournalError):
+    pass
+
+
+class IdempotencyKeyConflictError(TransactionJournalError):
+    def __init__(self, idempotency_key: str, transaction: dict[str, Any]):
+        super().__init__(
+            f"Idempotency key {idempotency_key!r} already belongs to "
+            f"transaction {transaction['transaction_id']} "
+            f"({transaction['status']})"
+        )
+        self.idempotency_key = idempotency_key
+        self.transaction = transaction
+
+
+class JournalDecisionError(TransactionJournalError):
+    def __init__(
+        self,
+        transaction_id: str,
+        transaction_outcome: str,
+        cause: Exception,
+    ):
+        super().__init__(
+            f"SQLite transaction {transaction_outcome}, but its journal "
+            f"decision was not made durable: {cause}"
+        )
+        self.transaction_id = transaction_id
+        self.transaction_outcome = transaction_outcome
+        self.transaction_committed = transaction_outcome == "committed"
+        self.acknowledged = False
+        self.cause = cause
+
+
+class JournalTransactionAbortedError(TransactionJournalError):
+    def __init__(self, transaction_id: str):
+        super().__init__(
+            "The transaction contained a failed or unsupported journaled "
+            "statement and was rolled back"
+        )
+        self.transaction_id = transaction_id
+        self.transaction_committed = False
+
+
+class JournalUnsupportedSQLError(TransactionJournalError):
+    pass
+
+
+class JournalReplayError(TransactionJournalError):
+    def __init__(
+        self,
+        transaction_id: str | None,
+        last_replayed_sequence: int,
+        cause: Exception,
+    ):
+        super().__init__(
+            f"Transaction replay stopped at sequence "
+            f"{last_replayed_sequence}: {cause}"
+        )
+        self.transaction_id = transaction_id
+        self.last_replayed_sequence = last_replayed_sequence
+        self.cause = cause
+
+
+def _journal_json(value: Any) -> bytes:
+    return json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+
+
+def _fsync_directory(path: Path) -> None:
+    if os.name == "nt":
+        return
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _encode_journal_value(value: Any) -> Any:
+    if value is None or isinstance(value, (str, bool, int)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise TypeError("Journaled float parameters must be finite")
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        return {
+            "$storq_type": "bytes",
+            "base64": base64.b64encode(value).decode("ascii"),
+        }
+    raise TypeError(
+        "Journaled SQLite parameters must be None, bool, int, finite float, "
+        "str, bytes, or bytearray"
+    )
+
+
+def _decode_journal_value(value: Any) -> Any:
+    if isinstance(value, dict) and value.get("$storq_type") == "bytes":
+        try:
+            return base64.b64decode(value["base64"], validate=True)
+        except (KeyError, ValueError) as error:
+            raise JournalCorruptionError(
+                "Journal contains an invalid binary parameter"
+            ) from error
+    return value
+
+
+class _TransactionJournal:
+    _GENESIS = "0" * 64
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path).expanduser().resolve(strict=False)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock_stream = None
+        self._records: list[dict[str, Any]] = []
+        self._transactions: dict[str, dict[str, Any]] = {}
+        self._idempotency_keys: dict[str, str] = {}
+        self._next_record_sequence = 1
+        self._next_transaction_sequence = 1
+        self._previous_checksum = self._GENESIS
+        self._blocked_error: str | None = None
+        self._acquire_lock()
+        try:
+            created = False
+            if not self.path.exists():
+                descriptor = os.open(
+                    self.path,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                    0o600,
+                )
+                os.close(descriptor)
+                created = True
+            if os.name != "nt":
+                os.chmod(self.path, 0o600)
+                if created:
+                    _fsync_directory(self.path.parent)
+            self._load()
+        except BaseException:
+            self.close()
+            raise
+
+    def _acquire_lock(self) -> None:
+        lock_path = self.path.with_name(self.path.name + ".lock")
+        self._lock_stream = lock_path.open("a+b")
+        try:
+            if os.name != "nt":
+                os.chmod(lock_path, 0o600)
+            self._lock_stream.seek(0, os.SEEK_END)
+            if self._lock_stream.tell() == 0:
+                self._lock_stream.write(b"\0")
+                self._lock_stream.flush()
+            self._lock_stream.seek(0)
+        except BaseException:
+            self._lock_stream.close()
+            self._lock_stream = None
+            raise
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(
+                    self._lock_stream.fileno(), msvcrt.LK_NBLCK, 1
+                )
+            else:
+                import fcntl
+                fcntl.flock(
+                    self._lock_stream.fileno(),
+                    fcntl.LOCK_EX | fcntl.LOCK_NB,
+                )
+        except (OSError, ImportError) as error:
+            self._lock_stream.close()
+            self._lock_stream = None
+            raise JournalInUseError(
+                f"Unable to exclusively lock transaction journal {self.path}"
+            ) from error
+
+    def close(self) -> None:
+        if self._lock_stream is None:
+            return
+        try:
+            self._lock_stream.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(
+                    self._lock_stream.fileno(), msvcrt.LK_UNLCK, 1
+                )
+            else:
+                import fcntl
+                fcntl.flock(self._lock_stream.fileno(), fcntl.LOCK_UN)
+        finally:
+            self._lock_stream.close()
+            self._lock_stream = None
+
+    @property
+    def blocked(self) -> bool:
+        return self._blocked_error is not None
+
+    @property
+    def blocked_error(self) -> str | None:
+        return self._blocked_error
+
+    @property
+    def highest_committed_sequence(self) -> int:
+        committed = [
+            item["sequence"]
+            for item in self._transactions.values()
+            if item["status"] == "committed"
+        ]
+        return max(committed, default=0)
+
+    @property
+    def last_transaction_sequence(self) -> int:
+        return self._next_transaction_sequence - 1
+
+    def _load(self) -> None:
+        if not self.path.exists():
+            return
+        content = self.path.read_bytes()
+        if content and not content.endswith(b"\n"):
+            raise JournalCorruptionError(
+                "Transaction journal ends with an incomplete record"
+            )
+        for line_number, raw_line in enumerate(content.splitlines(), start=1):
+            try:
+                record = json.loads(raw_line)
+                self._verify_record(record, line_number)
+                self._apply_record(record, line_number)
+            except JournalCorruptionError:
+                raise
+            except (TypeError, ValueError, KeyError, json.JSONDecodeError) as error:
+                raise JournalCorruptionError(
+                    f"Invalid transaction journal record at line {line_number}"
+                ) from error
+            self._records.append(record)
+            self._next_record_sequence += 1
+            self._previous_checksum = record["checksum"]
+        pending = [
+            item for item in self._transactions.values()
+            if item["status"] == "pending"
+        ]
+        if pending:
+            item = pending[0]
+            item["status"] = "uncertain"
+            self._blocked_error = (
+                "A transaction intent has no durable decision: "
+                + item["transaction_id"]
+            )
+
+    def _verify_record(self, record: Any, line_number: int) -> None:
+        if not isinstance(record, dict):
+            raise JournalCorruptionError(
+                f"Invalid transaction journal record at line {line_number}"
+            )
+        checksum = record.get("checksum")
+        previous = record.get("previous_checksum")
+        if (
+            record.get("schema_version") != 1
+            or record.get("record_sequence") != self._next_record_sequence
+            or previous != self._previous_checksum
+            or not isinstance(checksum, str)
+        ):
+            raise JournalCorruptionError(
+                f"Transaction journal chain is invalid at line {line_number}"
+            )
+        unsigned = {key: value for key, value in record.items() if key != "checksum"}
+        expected = hashlib.sha256(_journal_json(unsigned)).hexdigest()
+        if checksum != expected:
+            raise JournalCorruptionError(
+                f"Transaction journal checksum failed at line {line_number}"
+            )
+
+    def _apply_record(self, record: dict[str, Any], line_number: int) -> None:
+        event = record.get("event")
+        transaction_id = record.get("transaction_id")
+        transaction_sequence = record.get("transaction_sequence")
+        if not isinstance(transaction_id, str) or not transaction_id:
+            raise JournalCorruptionError(
+                f"Missing transaction identity at line {line_number}"
+            )
+        if event == "intent":
+            if self.blocked or transaction_id in self._transactions:
+                raise JournalCorruptionError(
+                    f"Unexpected transaction intent at line {line_number}"
+                )
+            if transaction_sequence != self._next_transaction_sequence:
+                raise JournalCorruptionError(
+                    f"Out-of-order transaction sequence at line {line_number}"
+                )
+            idempotency_key = record.get("idempotency_key")
+            if idempotency_key is not None:
+                if not isinstance(idempotency_key, str) \
+                        or idempotency_key in self._idempotency_keys:
+                    raise JournalCorruptionError(
+                        f"Duplicate or invalid idempotency key at line {line_number}"
+                    )
+                self._idempotency_keys[idempotency_key] = transaction_id
+            self._transactions[transaction_id] = {
+                "transaction_id": transaction_id,
+                "sequence": transaction_sequence,
+                "idempotency_key": idempotency_key,
+                "started_at": record.get("timestamp"),
+                "status": "pending",
+                "statements": [],
+                "decision_at": None,
+            }
+            self._next_transaction_sequence += 1
+            return
+
+        transaction = self._transactions.get(transaction_id)
+        if (
+            transaction is None
+            or transaction["sequence"] != transaction_sequence
+            or transaction["status"] != "pending"
+        ):
+            raise JournalCorruptionError(
+                f"Journal record has no matching pending intent at line {line_number}"
+            )
+        if event == "statement":
+            statement = record.get("statement")
+            if not isinstance(statement, dict):
+                raise JournalCorruptionError(
+                    f"Invalid statement record at line {line_number}"
+                )
+            transaction["statements"].append(statement)
+            return
+        if event == "decision":
+            outcome = record.get("outcome")
+            if outcome not in {"committed", "rolled_back", "uncertain"}:
+                raise JournalCorruptionError(
+                    f"Invalid decision at line {line_number}"
+                )
+            transaction["status"] = outcome
+            transaction["decision_at"] = record.get("timestamp")
+            if outcome == "uncertain":
+                self._blocked_error = (
+                    "A transaction has an uncertain outcome: "
+                    + transaction_id
+                )
+            return
+        raise JournalCorruptionError(
+            f"Unknown transaction journal event at line {line_number}"
+        )
+
+    def _append(self, event: str, transaction_id: str, **fields) -> None:
+        self._ensure_writable()
+        record = {
+            "schema_version": 1,
+            "record_sequence": self._next_record_sequence,
+            "event": event,
+            "transaction_id": transaction_id,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "previous_checksum": self._previous_checksum,
+            **fields,
+        }
+        checksum = hashlib.sha256(_journal_json(record)).hexdigest()
+        record["checksum"] = checksum
+        line = _journal_json(record) + b"\n"
+        try:
+            with self.path.open("ab") as stream:
+                stream.write(line)
+                stream.flush()
+                os.fsync(stream.fileno())
+        except OSError as error:
+            self._blocked_error = f"Journal append failed: {error}"
+            raise TransactionJournalError(self._blocked_error) from error
+        self._records.append(record)
+        self._next_record_sequence += 1
+        self._previous_checksum = checksum
+        try:
+            self._apply_record(record, self._next_record_sequence - 1)
+        except JournalCorruptionError as error:
+            self._blocked_error = str(error)
+            raise
+
+    def _ensure_writable(self) -> None:
+        if self._blocked_error is not None:
+            raise JournalIncompleteError(
+                f"Journal writes are blocked: {self._blocked_error}"
+            )
+
+    def block(self, message: str) -> None:
+        if self._blocked_error is None:
+            self._blocked_error = message
+
+    def mark_decision_uncertain(
+        self, transaction_id: str, outcome: str, message: str
+    ) -> None:
+        transaction = self._transactions.get(transaction_id)
+        if transaction is not None and transaction["status"] == "pending":
+            transaction["status"] = f"{outcome}_unacknowledged"
+        self.block(message)
+
+    def begin(self, transaction_id: str, idempotency_key: str | None) -> None:
+        self._ensure_writable()
+        if any(
+            item["status"] == "pending"
+            for item in self._transactions.values()
+        ):
+            self.block("An earlier transaction has no durable decision")
+            raise JournalIncompleteError(self._blocked_error)
+        if idempotency_key is not None:
+            existing_id = self._idempotency_keys.get(idempotency_key)
+            if existing_id is not None:
+                raise IdempotencyKeyConflictError(
+                    idempotency_key, self.transaction_status(existing_id)
+                )
+        self._append(
+            "intent",
+            transaction_id,
+            transaction_sequence=self._next_transaction_sequence,
+            idempotency_key=idempotency_key,
+        )
+
+    def append_statement(
+        self,
+        transaction_id: str,
+        sql: str,
+        operation: str,
+        parameters: tuple[Any, ...],
+    ) -> None:
+        transaction = self._transactions.get(transaction_id)
+        if transaction is None or transaction["status"] != "pending":
+            raise JournalIncompleteError(
+                "Cannot journal a statement without a pending transaction intent"
+            )
+        if len(parameters) == 1 and isinstance(parameters[0], dict):
+            style = "named"
+            source = parameters[0]
+            if not all(isinstance(key, str) for key in source):
+                raise TypeError(
+                    "Journaled named parameter keys must be strings"
+                )
+            values = {
+                key: _encode_journal_value(value)
+                for key, value in source.items()
+            }
+        else:
+            style = "positional"
+            positional = parameters
+            if len(parameters) == 1 and isinstance(
+                parameters[0], (tuple, list)
+            ):
+                positional = tuple(parameters[0])
+            values = [_encode_journal_value(value) for value in positional]
+        self._append(
+            "statement",
+            transaction_id,
+            transaction_sequence=transaction["sequence"],
+            statement={
+                "sql": sql,
+                "operation": operation,
+                "parameter_style": style,
+                "parameters": values,
+            },
+        )
+
+    def decide(self, transaction_id: str, outcome: str) -> None:
+        transaction = self._transactions.get(transaction_id)
+        if transaction is None or transaction["status"] != "pending":
+            raise JournalIncompleteError(
+                "Cannot record a decision without a pending transaction intent"
+            )
+        self._append(
+            "decision",
+            transaction_id,
+            transaction_sequence=transaction["sequence"],
+            outcome=outcome,
+        )
+
+    def transaction_status(self, transaction_id: str) -> dict[str, Any]:
+        transaction = self._transactions.get(transaction_id)
+        if transaction is None:
+            raise KeyError(transaction_id)
+        return {
+            key: value
+            for key, value in transaction.items()
+            if key != "statements"
+        }
+
+    def status_by_key(self, idempotency_key: str) -> dict[str, Any]:
+        transaction_id = self._idempotency_keys.get(idempotency_key)
+        if transaction_id is None:
+            raise KeyError(idempotency_key)
+        return self.transaction_status(transaction_id)
+
+    def replay_entries(
+        self, after_sequence: int
+    ) -> tuple[int, list[dict[str, Any]]]:
+        if self.blocked:
+            raise JournalIncompleteError(
+                f"Journal is incomplete: {self._blocked_error}"
+            )
+        target_sequence = self.highest_committed_sequence
+        if after_sequence > target_sequence:
+            raise JournalIncompleteError(
+                "Recovery point sequence is newer than the journal's "
+                "highest committed sequence"
+            )
+        entries = []
+        for sequence in range(after_sequence + 1, target_sequence + 1):
+            transaction = next(
+                (
+                    item for item in self._transactions.values()
+                    if item["sequence"] == sequence
+                ),
+                None,
+            )
+            if transaction is None or transaction["status"] not in {
+                "committed", "rolled_back"
+            }:
+                raise JournalIncompleteError(
+                    f"Transaction sequence {sequence} is missing or unresolved"
+                )
+            entries.append(transaction)
+        return target_sequence, entries
+
+
 def _sql_category(sql: str) -> str:
     if not isinstance(sql, str):
         return "unknown"
@@ -147,6 +683,24 @@ def _sql_category(sql: str) -> str:
     if keyword in {"BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE"}:
         return "transaction"
     return keyword.lower() if keyword else "unknown"
+
+
+def _journal_table_references(sql: str) -> list[str]:
+    return re.findall(
+        r"\b(?:FROM|JOIN|INTO|UPDATE)\s+([A-Za-z_][A-Za-z0-9_]*)\b",
+        sql,
+        flags=re.IGNORECASE,
+    )
+
+
+_JOURNAL_SAFE_FUNCTIONS = {
+    "ABS", "AVG", "CAST", "CHAR", "COALESCE", "COUNT", "HEX", "IFNULL",
+    "INSTR", "LENGTH", "LOWER", "MAX", "MIN", "NULLIF", "QUOTE", "ROUND",
+    "RTRIM", "SUBSTR", "SUBSTRING", "SUM", "TRIM", "UNICODE", "UPPER",
+}
+_JOURNAL_SQL_PAREN_KEYWORDS = {
+    "CONFLICT", "EXISTS", "FILTER", "IN", "OVER", "SELECT", "VALUES",
+}
 
 
 def _error_category(error: Exception) -> tuple[str, bool]:
@@ -254,23 +808,69 @@ class RecoveryPointRetentionError(RuntimeError):
 
 
 class _ManagedSQLiteTransaction:
-    def __init__(self, database: ManagedSQLiteDatabase, transaction):
+    def __init__(
+        self,
+        database: ManagedSQLiteDatabase,
+        transaction,
+        idempotency_key: str | None = None,
+    ):
         self._database = database
         self._transaction = transaction
-        self._transaction_id: str | None = None
+        self._transaction_id = uuid.uuid4().hex
+        self._idempotency_key = idempotency_key
+        self._started = False
 
     @property
     def is_active(self) -> bool:
         return self._transaction.is_active
 
+    @property
+    def transaction_id(self) -> str:
+        return self._transaction_id
+
     def begin(self):
-        self._transaction.begin()
-        self._transaction_id = self._database._begin_managed_transaction()
+        if self._started:
+            raise RuntimeError("A managed transaction cannot be started twice")
+        self._database._begin_managed_transaction(
+            self._transaction_id, self._idempotency_key
+        )
+        try:
+            self._transaction.begin()
+        except Exception as error:
+            try:
+                self._database._write_journal_decision(
+                    self._transaction_id, "rolled_back"
+                )
+            except JournalDecisionError:
+                self._database._finish_managed_transaction(
+                    self._transaction_id, "uncertain", str(error)
+                )
+                raise
+            self._database._finish_managed_transaction(
+                self._transaction_id, "failed", str(error)
+            )
+            raise
+        self._started = True
         return self
 
     def commit(self) -> None:
-        if self._transaction_id is None:
+        if not self._started or not self._transaction.is_active:
             raise RuntimeError("The managed transaction has not begun")
+        if self._transaction_id in self._database._failed_journal_transactions:
+            try:
+                self._transaction.rollback()
+                self._database._write_journal_decision(
+                    self._transaction_id, "rolled_back"
+                )
+            except Exception as error:
+                self._database._finish_managed_transaction(
+                    self._transaction_id, "uncertain", str(error)
+                )
+                raise
+            self._database._finish_managed_transaction(
+                self._transaction_id, "rolled_back"
+            )
+            raise JournalTransactionAbortedError(self._transaction_id)
         self._database._run_invariants(
             self._transaction_id, self._transaction
         )
@@ -282,41 +882,86 @@ class _ManagedSQLiteTransaction:
                 try:
                     self._transaction.rollback()
                 except Exception as rollback_error:
+                    self._database._mark_journal_blocked(
+                        f"Rollback outcome is uncertain: {rollback_error}"
+                    )
                     self._database._finish_managed_transaction(
                         transaction_id,
                         "uncertain",
                         f"{error}; rollback failed: {rollback_error}",
                     )
                     raise
+                try:
+                    self._database._write_journal_decision(
+                        transaction_id, "rolled_back"
+                    )
+                except JournalDecisionError:
+                    self._database._finish_managed_transaction(
+                        transaction_id, "uncertain", str(error)
+                    )
+                    raise
                 self._database._finish_managed_transaction(
                     transaction_id, "rolled_back", str(error)
                 )
             else:
-                _, uncertain = _error_category(error)
+                if self._database._journal is not None:
+                    try:
+                        self._database._write_journal_decision(
+                            transaction_id, "uncertain"
+                        )
+                    except JournalDecisionError:
+                        self._database._finish_managed_transaction(
+                            transaction_id, "uncertain", str(error)
+                        )
+                        raise
+                    self._database._mark_journal_blocked(
+                        "SQLite commit outcome is uncertain"
+                    )
                 self._database._finish_managed_transaction(
                     transaction_id,
-                    "uncertain" if uncertain or not self._database.is_healthy
-                    else "failed",
+                    "uncertain",
                     str(error),
                 )
             raise
 
         transaction_id = self._transaction_id
+        try:
+            self._database._write_journal_decision(
+                transaction_id, "committed"
+            )
+        except JournalDecisionError:
+            self._database._finish_managed_transaction(
+                transaction_id, "uncertain",
+                "SQLite committed but its journal decision was not durable",
+            )
+            raise
         self._database._finish_managed_transaction(
             transaction_id, "committed"
         )
         self._database._after_managed_commit(transaction_id)
 
     def rollback(self) -> None:
-        if self._transaction_id is None:
+        if not self._started:
             self._transaction.rollback()
             return
         transaction_id = self._transaction_id
         try:
             self._transaction.rollback()
         except Exception as error:
+            self._database._mark_journal_blocked(
+                f"Rollback outcome is uncertain: {error}"
+            )
             self._database._finish_managed_transaction(
                 transaction_id, "uncertain", str(error)
+            )
+            raise
+        try:
+            self._database._write_journal_decision(
+                transaction_id, "rolled_back"
+            )
+        except JournalDecisionError:
+            self._database._finish_managed_transaction(
+                transaction_id, "uncertain", "SQLite rolled back"
             )
             raise
         self._database._finish_managed_transaction(
@@ -325,12 +970,12 @@ class _ManagedSQLiteTransaction:
 
     def execute(self, sql: str, *parameters: Any) -> None:
         self._database._execute_statement(
-            self._transaction.execute, sql, parameters
+            self._transaction.execute, sql, parameters, operation="execute"
         )
 
     def fetchall(self, sql: str, *parameters: Any) -> list[list[Any]]:
         return self._database._execute_statement(
-            self._transaction.fetchall, sql, parameters
+            self._transaction.fetchall, sql, parameters, operation="fetchall"
         )
 
     def fetchone(self, sql: str, *parameters: Any) -> list[Any] | None:
@@ -396,7 +1041,8 @@ class ManagedSQLiteDatabase:
     def __init__(self, path: str | Path, *, read_only: bool = False,
                  timeout_ms: int = 5000,
                  recovery_points: RecoveryPointPolicy | None = None,
-                 health_policy: ManagedHealthPolicy | None = None):
+                 health_policy: ManagedHealthPolicy | None = None,
+                 transaction_journal: str | Path | None = None):
         if getattr(_native, "SQLiteAdapter", None) is None:
             raise RuntimeError("The Storq native SQLite adapter is unavailable")
         if not isinstance(timeout_ms, int) or timeout_ms < 1:
@@ -421,6 +1067,19 @@ class ManagedSQLiteDatabase:
         self.read_only = read_only
         self.recovery_points = recovery_points or RecoveryPointPolicy()
         self.health_policy = health_policy or ManagedHealthPolicy()
+        self.journal_path: Path | None = None
+        self._journal: _TransactionJournal | None = None
+        self._journal_blocked_error: str | None = None
+        self._failed_journal_transactions: set[str] = set()
+        journal_path = None
+        if transaction_journal is not None:
+            journal_path = Path(transaction_journal).expanduser().resolve(
+                strict=False
+            )
+            if journal_path == path.resolve(strict=False):
+                raise ValueError(
+                    "Transaction journal must be separate from the SQLite database"
+                )
         if self.health_policy.mode != "none" and (
             not hasattr(_native.SQLiteConnection, "is_healthy")
             or not hasattr(_native.SQLiteConnection, "_mark_unhealthy")
@@ -440,12 +1099,21 @@ class ManagedSQLiteDatabase:
             raise RuntimeError(
                 "Automatic recovery-point policies require a rebuilt Storq native extension"
             )
+        if journal_path is not None:
+            self._journal = _TransactionJournal(journal_path)
+            self.journal_path = journal_path
+            self._journal_blocked_error = self._journal.blocked_error
         self._commits_since_recovery_point = 0
         self._last_recovery_point_at = datetime.now(timezone.utc)
         self.adapter = _native.SQLiteAdapter()
         adapter_config = _native.AdapterConfig()
         adapter_config.database_path = str(path)
-        self.adapter.initialize(adapter_config)
+        try:
+            self.adapter.initialize(adapter_config)
+        except BaseException:
+            if self._journal is not None:
+                self._journal.close()
+            raise
 
         connection_config = _native.DatabaseConnectionConfig()
         connection_config.database_path = str(path)
@@ -455,10 +1123,19 @@ class ManagedSQLiteDatabase:
             self.connection = self.adapter.connect(connection_config)
         except BaseException:
             self.adapter.shutdown()
+            if self._journal is not None:
+                self._journal.close()
             raise
 
     def __enter__(self) -> ManagedSQLiteDatabase:
-        self.connection.open()
+        try:
+            self.connection.open()
+        except BaseException as error:
+            try:
+                self.close()
+            except BaseException as cleanup_error:
+                raise cleanup_error from error
+            raise
         return self
 
     def __exit__(self, exception_type, exception, traceback) -> bool:
@@ -466,8 +1143,14 @@ class ManagedSQLiteDatabase:
         return False
 
     def close(self) -> None:
-        self.connection.close()
-        self.adapter.shutdown()
+        try:
+            self.connection.close()
+        finally:
+            try:
+                self.adapter.shutdown()
+            finally:
+                if self._journal is not None:
+                    self._journal.close()
 
     @property
     def is_open(self) -> bool:
@@ -495,6 +1178,7 @@ class ManagedSQLiteDatabase:
             lambda transaction: transaction.execute,
             sql,
             parameters,
+            operation="execute",
         )
 
     def fetchall(self, sql: str, *parameters: Any) -> list[list[Any]]:
@@ -503,6 +1187,7 @@ class ManagedSQLiteDatabase:
             lambda transaction: transaction.fetchall,
             sql,
             parameters,
+            operation="fetchall",
         )
 
     def fetchone(self, sql: str, *parameters: Any) -> list[Any] | None:
@@ -512,28 +1197,72 @@ class ManagedSQLiteDatabase:
     def _in_transaction(self) -> bool:
         return bool(getattr(self.connection, "in_transaction", False))
 
-    def transaction(self):
-        return _ManagedSQLiteTransaction(self, self.connection.transaction())
+    def transaction(
+        self, *, idempotency_key: str | None = None
+    ) -> _ManagedSQLiteTransaction:
+        if idempotency_key is not None and (
+            not isinstance(idempotency_key, str)
+            or not idempotency_key.strip()
+            or len(idempotency_key) > 256
+        ):
+            raise ValueError(
+                "idempotency_key must be a non-empty string of at most 256 characters"
+            )
+        if idempotency_key is not None and self._journal is None:
+            raise ValueError(
+                "idempotency_key requires transaction_journal configuration"
+            )
+        return _ManagedSQLiteTransaction(
+            self,
+            self.connection.transaction(),
+            idempotency_key,
+        )
 
     def _run_managed_statement(
         self, execute, transaction_execute, sql: str,
-        parameters: tuple[Any, ...],
+        parameters: tuple[Any, ...], *, operation: str,
     ):
         category = _sql_category(sql)
-        if (
+        needs_journal_transaction = (
+            self._journal is not None
+            and self._active_transaction_id is None
+            and self._needs_journal_transaction(sql, category)
+        )
+        needs_invariant_transaction = (
             self._active_transaction_id is None
             and self.health_policy.invariants
             and not self.read_only
             and self._needs_invariant_transaction(sql, category)
-        ):
+        )
+        if needs_journal_transaction or needs_invariant_transaction:
             transaction = self.transaction()
             with transaction:
                 return self._execute_statement(
                     transaction_execute(transaction._transaction),
                     sql,
                     parameters,
+                    operation=operation,
                 )
-        return self._execute_statement(execute, sql, parameters)
+        if self._journal is not None and category == "transaction":
+            raise TransactionJournalError(
+                "Use database.transaction() instead of transaction-control SQL "
+                "when journaling is enabled"
+            )
+        return self._execute_statement(
+            execute, sql, parameters, operation=operation
+        )
+
+    def _needs_journal_transaction(self, sql: str, category: str) -> bool:
+        if category == "read":
+            return False
+        if category == "pragma":
+            statement_is_read_only = getattr(
+                self.connection, "_statement_is_read_only", None
+            )
+            if callable(statement_is_read_only):
+                return not statement_is_read_only(sql)
+            return "=" in sql
+        return True
 
     def _needs_invariant_transaction(self, sql: str, category: str) -> bool:
         if category in {"write", "schema"}:
@@ -550,10 +1279,140 @@ class ManagedSQLiteDatabase:
         except ValueError:
             return False
 
-    def _execute_statement(self, execute, sql: str, parameters: tuple[Any, ...]):
+    def _validate_journal_statement(self, sql: str) -> None:
+        if not isinstance(sql, str):
+            raise JournalUnsupportedSQLError(
+                "Journaled statements must be SQL strings"
+            )
+        normalized = sql.strip()
+        if normalized.endswith(";"):
+            normalized = normalized[:-1].rstrip()
+        if (
+            not normalized
+            or ";" in normalized
+            or "--" in normalized
+            or "/*" in normalized
+            or "*/" in normalized
+            or "__storq_replay_cursor" in normalized.lower()
+        ):
+            raise JournalUnsupportedSQLError(
+                "Journaled SQL cannot contain comments, multiple statements, "
+                "or the reserved replay-cursor table"
+            )
+
+        category = _sql_category(normalized)
+        if category not in {"read", "write"}:
+            raise JournalUnsupportedSQLError(
+                "The journal supports only deterministic SELECT and "
+                "INSERT/UPDATE/DELETE statements"
+            )
+        if category == "write" and not re.match(
+            r"^\s*(INSERT|UPDATE|DELETE)\b", normalized, re.IGNORECASE
+        ):
+            raise JournalUnsupportedSQLError(
+                "Only INSERT, UPDATE, and DELETE can be replayed"
+            )
+        if category == "read" and re.match(
+            r"^\s*WITH\b", normalized, re.IGNORECASE
+        ):
+            raise JournalUnsupportedSQLError(
+                "Common-table expressions are not in the strict replay subset"
+            )
+        if re.search(
+            r"\b(CURRENT_DATE|CURRENT_TIME|CURRENT_TIMESTAMP)\b",
+            normalized,
+            flags=re.IGNORECASE,
+        ):
+            raise JournalUnsupportedSQLError(
+                "Nondeterministic SQLite time keywords are not replayable"
+            )
+
+        references = _journal_table_references(normalized)
+        if category == "write" and not references:
+            raise JournalUnsupportedSQLError(
+                "Unable to identify a replayable write target"
+            )
+        referenced_tables = {name.lower() for name in references}
+        function_sql = normalized
+        insert_columns = re.search(
+            r"\bINSERT\s+INTO\s+[A-Za-z_][A-Za-z0-9_]*\s*(\([^)]*\))",
+            function_sql,
+            flags=re.IGNORECASE,
+        )
+        if insert_columns is not None:
+            function_sql = (
+                function_sql[:insert_columns.start(1)]
+                + " "
+                + function_sql[insert_columns.end(1):]
+            )
+        for function_name in re.findall(
+            r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+            function_sql,
+        ):
+            upper_name = function_name.upper()
+            if upper_name in _JOURNAL_SAFE_FUNCTIONS \
+                    or upper_name in _JOURNAL_SQL_PAREN_KEYWORDS:
+                continue
+            if function_name.lower() in referenced_tables:
+                continue
+            raise JournalUnsupportedSQLError(
+                f"Function {function_name!r} is not in the deterministic replay subset"
+            )
+
+        for table_name in referenced_tables:
+            if table_name.startswith("sqlite_"):
+                raise JournalUnsupportedSQLError(
+                    "SQLite internal tables cannot be journaled"
+                )
+            table_rows = self.connection.fetchall(
+                "SELECT type, sql FROM sqlite_master WHERE name = ?",
+                table_name,
+            )
+            if not table_rows or table_rows[0][0] != "table":
+                raise JournalUnsupportedSQLError(
+                    f"Journaled SQL must reference ordinary tables; "
+                    f"{table_name!r} is not one"
+                )
+            create_sql = str(table_rows[0][1] or "").lower()
+            if "create virtual table" in create_sql:
+                raise JournalUnsupportedSQLError(
+                    f"Virtual table {table_name!r} cannot be replayed"
+                )
+            if re.search(
+                r"\b(CURRENT_DATE|CURRENT_TIME|CURRENT_TIMESTAMP)\b|"
+                r"\b(RANDOM|RANDOMBLOB|DATETIME|JULIANDAY|STRFTIME|"
+                r"UNIXEPOCH)\s*\(",
+                create_sql,
+            ):
+                raise JournalUnsupportedSQLError(
+                    f"Table {table_name!r} has a nondeterministic schema default"
+                )
+
+        if category == "write":
+            trigger_rows = self.connection.fetchall(
+                "SELECT name FROM sqlite_master WHERE type = 'trigger' LIMIT 1"
+            )
+            if trigger_rows:
+                raise JournalUnsupportedSQLError(
+                    "Replay is disabled while the database contains triggers"
+                )
+
+    def _execute_statement(
+        self,
+        execute,
+        sql: str,
+        parameters: tuple[Any, ...],
+        *,
+        operation: str,
+    ):
         category = _sql_category(sql)
         transaction_id = self._active_transaction_id or uuid.uuid4().hex
         was_in_managed_transaction = self._active_transaction_id is not None
+        if self._journal is not None \
+                and transaction_id in self._failed_journal_transactions:
+            raise JournalTransactionAbortedError(transaction_id)
+        if self._journal is not None and was_in_managed_transaction:
+            self._ensure_journal_writable()
         if self._running_health_callback and self._is_mutating_statement(
             sql, category
         ):
@@ -590,6 +1449,16 @@ class ManagedSQLiteDatabase:
         self._append_transaction_operation(transaction_id, sequence)
 
         try:
+            if self._journal is not None and was_in_managed_transaction:
+                self._ensure_journal_writable()
+                if operation not in {"execute", "fetchall"}:
+                    raise JournalUnsupportedSQLError(
+                        f"Unsupported journal operation: {operation}"
+                    )
+                self._validate_journal_statement(sql)
+                self._journal.append_statement(
+                    transaction_id, sql, operation, parameters
+                )
             result = execute(sql, *parameters)
         except Exception as error:
             error_category, uncertain = _error_category(error)
@@ -602,6 +1471,8 @@ class ManagedSQLiteDatabase:
                 error=str(error),
                 outcome_uncertain=outcome_uncertain,
             )
+            if self._journal is not None and was_in_managed_transaction:
+                self._failed_journal_transactions.add(transaction_id)
             if not was_in_managed_transaction:
                 self._finish_managed_transaction(
                     transaction_id,
@@ -677,10 +1548,16 @@ class ManagedSQLiteDatabase:
                 self._trim_history()
                 return
 
-    def _begin_managed_transaction(self) -> str:
+    def _begin_managed_transaction(
+        self,
+        transaction_id: str,
+        idempotency_key: str | None,
+    ) -> str:
         if self._active_transaction_id is not None:
             raise RuntimeError("A managed transaction is already active")
-        transaction_id = uuid.uuid4().hex
+        self._ensure_journal_writable()
+        if self._journal is not None:
+            self._journal.begin(transaction_id, idempotency_key)
         self._active_transaction_id = transaction_id
         self._transaction_records.append(
             ManagedTransactionRecord(
@@ -693,6 +1570,66 @@ class ManagedSQLiteDatabase:
         )
         self._trim_history()
         return transaction_id
+
+    def _ensure_journal_writable(self) -> None:
+        if self._journal_blocked_error is not None:
+            raise JournalIncompleteError(
+                f"Managed writes are blocked by the transaction journal: "
+                f"{self._journal_blocked_error}"
+            )
+        if self._journal is not None and self._journal.blocked:
+            self._journal_blocked_error = self._journal.blocked_error
+            raise JournalIncompleteError(
+                f"Managed writes are blocked by the transaction journal: "
+                f"{self._journal_blocked_error}"
+            )
+
+    def _mark_journal_blocked(self, message: str) -> None:
+        if self._journal is None:
+            return
+        self._journal_blocked_error = message
+        self._journal.block(message)
+        mark_unhealthy = getattr(self.connection, "_mark_unhealthy", None)
+        if callable(mark_unhealthy):
+            mark_unhealthy(f"Transaction journal is blocked: {message}")
+
+    def _write_journal_decision(
+        self, transaction_id: str, outcome: str
+    ) -> None:
+        if self._journal is None:
+            return
+        try:
+            self._journal.decide(transaction_id, outcome)
+        except Exception as error:
+            self._mark_journal_blocked(str(error))
+            self._journal.mark_decision_uncertain(
+                transaction_id, outcome, str(error)
+            )
+            raise JournalDecisionError(
+                transaction_id, outcome, error
+            ) from error
+        if outcome == "uncertain":
+            self._mark_journal_blocked(
+                f"Transaction {transaction_id} has an uncertain outcome"
+            )
+
+    def transaction_status(
+        self,
+        *,
+        transaction_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        if self._journal is None:
+            raise RuntimeError(
+                "transaction_status requires transaction_journal configuration"
+            )
+        if (transaction_id is None) == (idempotency_key is None):
+            raise ValueError(
+                "Provide exactly one of transaction_id or idempotency_key"
+            )
+        if transaction_id is not None:
+            return self._journal.transaction_status(transaction_id)
+        return self._journal.status_by_key(idempotency_key)
 
     def _finish_managed_transaction(
         self,
@@ -719,6 +1656,7 @@ class ManagedSQLiteDatabase:
                 )
         if self._active_transaction_id == transaction_id:
             self._active_transaction_id = None
+        self._failed_journal_transactions.discard(transaction_id)
 
     def _run_invariants(self, transaction_id: str, transaction) -> None:
         for invariant in self.health_policy.invariants:
@@ -748,8 +1686,18 @@ class ManagedSQLiteDatabase:
         try:
             transaction.rollback()
         except Exception as error:
+            self._mark_journal_blocked(
+                f"Rollback outcome is uncertain: {error}"
+            )
             self._finish_managed_transaction(
                 transaction_id, "uncertain", str(error)
+            )
+            raise
+        try:
+            self._write_journal_decision(transaction_id, "rolled_back")
+        except JournalDecisionError:
+            self._finish_managed_transaction(
+                transaction_id, "uncertain", "SQLite rolled back"
             )
             raise
         self._finish_managed_transaction(transaction_id, "rolled_back")
@@ -895,7 +1843,8 @@ class ManagedSQLiteDatabase:
             raise RuntimeError(
                 "Named recovery points require a rebuilt Storq native extension"
             )
-        if self.connection.in_transaction:
+        if self._active_transaction_id is not None \
+                or self.connection.in_transaction:
             raise RuntimeError(
                 "Create recovery points only after the active transaction commits"
             )
@@ -930,10 +1879,11 @@ class ManagedSQLiteDatabase:
             raise ValueError("transaction_id must be a non-empty string")
         if not self.is_open:
             raise RuntimeError("The managed SQLite connection is closed")
-        if self._in_transaction():
+        if self._active_transaction_id is not None or self._in_transaction():
             raise RuntimeError(
                 "Create backups only after the active transaction commits"
             )
+        self._ensure_journal_writable()
 
         directory = (
             Path(backup_directory).expanduser()
@@ -1018,7 +1968,10 @@ class ManagedSQLiteDatabase:
                 "recovery_point": {
                     "checkpoint": checkpoint,
                     "transaction_id": transaction_id,
-                    "highest_committed_transaction_sequence": None,
+                    "highest_committed_transaction_sequence": (
+                        self._journal.highest_committed_sequence
+                        if self._journal is not None else None
+                    ),
                 },
                 "storq_backup_method": "sqlite3_backup",
                 "verified": True,
@@ -1044,6 +1997,147 @@ class ManagedSQLiteDatabase:
         backup_directory: str | Path | None = None,
     ) -> list[dict[str, Any]]:
         return self.list_verified_backups(backup_directory)
+
+    def replay_committed_transactions(
+        self,
+        candidate: str | Path,
+        *,
+        after: int | dict[str, Any] = 0,
+    ) -> dict[str, Any]:
+        if self._journal is None:
+            raise RuntimeError(
+                "Transaction replay requires transaction_journal configuration"
+            )
+        if isinstance(after, bool):
+            raise TypeError("after must be a transaction sequence or recovery point")
+        if isinstance(after, int):
+            base_sequence = after
+        elif isinstance(after, dict):
+            recovery_point = after.get("recovery_point")
+            base_sequence = (
+                recovery_point.get("highest_committed_transaction_sequence")
+                if isinstance(recovery_point, dict) else None
+            )
+            if base_sequence is None:
+                raise JournalIncompleteError(
+                    "Recovery point does not contain a journal sequence fence"
+                )
+        else:
+            raise TypeError(
+                "after must be a transaction sequence or recovery-point manifest"
+            )
+        if isinstance(base_sequence, bool) or not isinstance(base_sequence, int) \
+                or base_sequence < 0:
+            raise ValueError("Recovery-point sequence must be a non-negative integer")
+
+        target_sequence, _ = self._journal.replay_entries(base_sequence)
+        candidate_path = Path(candidate).expanduser().resolve(strict=False)
+        if candidate_path == self.path.resolve(strict=False):
+            raise ValueError("Replay candidate must differ from the source database")
+        if not candidate_path.exists() or not candidate_path.is_file():
+            raise FileNotFoundError(
+                f"Replay candidate must be an existing database file: {candidate_path}"
+            )
+
+        replayed_ids: list[str] = []
+        skipped_rollback_count = 0
+        last_sequence = base_sequence
+        with ManagedSQLiteDatabase(candidate_path) as recovered:
+            with recovered.transaction() as transaction:
+                transaction.execute(
+                    'CREATE TABLE IF NOT EXISTS "__storq_replay_cursor" ('
+                    "singleton INTEGER PRIMARY KEY CHECK(singleton = 1), "
+                    "base_sequence INTEGER NOT NULL, "
+                    "last_sequence INTEGER NOT NULL, "
+                    "last_transaction_id TEXT NOT NULL)"
+                )
+                cursor = transaction.fetchone(
+                    'SELECT base_sequence, last_sequence '
+                    'FROM "__storq_replay_cursor" WHERE singleton = 1'
+                )
+                if cursor is None:
+                    transaction.execute(
+                        'INSERT INTO "__storq_replay_cursor" '
+                        "(singleton, base_sequence, last_sequence, "
+                        "last_transaction_id) VALUES (1, ?, ?, ?)",
+                        base_sequence,
+                        base_sequence,
+                        f"checkpoint:{base_sequence}",
+                    )
+                elif cursor[0] != base_sequence:
+                    raise JournalIncompleteError(
+                        "Candidate replay cursor was initialized from a "
+                        "different recovery-point sequence"
+                    )
+                last_sequence = (
+                    base_sequence if cursor is None else int(cursor[1])
+                )
+
+            if last_sequence < base_sequence or last_sequence > target_sequence:
+                raise JournalIncompleteError(
+                    "Candidate replay cursor is outside the journal's replay range"
+                )
+            _, entries = self._journal.replay_entries(last_sequence)
+            for entry in entries:
+                sequence = entry["sequence"]
+                if sequence != last_sequence + 1:
+                    raise JournalIncompleteError(
+                        f"Replay sequence gap before transaction {sequence}"
+                    )
+                try:
+                    with recovered.transaction() as transaction:
+                        if entry["status"] == "committed":
+                            for statement in entry["statements"]:
+                                sql = statement["sql"]
+                                recovered._validate_journal_statement(sql)
+                                encoded = statement["parameters"]
+                                if statement["parameter_style"] == "named":
+                                    parameters = {
+                                        name: _decode_journal_value(value)
+                                        for name, value in encoded.items()
+                                    }
+                                    args = (parameters,)
+                                else:
+                                    args = tuple(
+                                        _decode_journal_value(value)
+                                        for value in encoded
+                                    )
+                                if statement["operation"] == "fetchall":
+                                    transaction.fetchall(sql, *args)
+                                elif statement["operation"] == "execute":
+                                    transaction.execute(sql, *args)
+                                else:
+                                    raise JournalCorruptionError(
+                                        "Journal contains an unsupported SQL operation"
+                                    )
+                        transaction.execute(
+                            'UPDATE "__storq_replay_cursor" '
+                            "SET last_sequence = ?, last_transaction_id = ? "
+                            "WHERE singleton = 1 AND last_sequence = ?",
+                            sequence,
+                            entry["transaction_id"],
+                            last_sequence,
+                        )
+                    last_sequence = sequence
+                    if entry["status"] == "committed":
+                        replayed_ids.append(entry["transaction_id"])
+                    else:
+                        skipped_rollback_count += 1
+                except Exception as error:
+                    raise JournalReplayError(
+                        entry["transaction_id"], last_sequence, error
+                    ) from error
+
+        return {
+            "status": "complete",
+            "complete": True,
+            "candidate": str(candidate_path),
+            "base_sequence": base_sequence,
+            "last_replayed_sequence": last_sequence,
+            "target_sequence": target_sequence,
+            "replayed_transaction_ids": replayed_ids,
+            "rolled_back_transactions_skipped": skipped_rollback_count,
+        }
 
     def _verified_backup_entries(
         self,
@@ -1423,8 +2517,10 @@ def open_database(
     timeout_ms: int = 5000,
     recovery_points: RecoveryPointPolicy | None = None,
     health_policy: ManagedHealthPolicy | None = None,
+    transaction_journal: str | Path | None = None,
 ) -> ManagedSQLiteDatabase:
     return ManagedSQLiteDatabase(path, read_only=read_only,
                                  timeout_ms=timeout_ms,
                                  recovery_points=recovery_points,
-                                 health_policy=health_policy)
+                                 health_policy=health_policy,
+                                 transaction_journal=transaction_journal)

@@ -241,9 +241,61 @@ generations for that source database and never removes the last verified point.
 `create_backup()` remains available for unnamed backup generations. A recovery
 point is a verified backup, not an automatic restore or repair operation.
 
+## Durable transaction journal and replay (Phase 4)
+
+`transaction_journal` is opt-in and must identify a file separate from the
+SQLite database. The journal stores managed transaction SQL and bound
+parameters so that committed transactions after a recovery point can be
+replayed:
+
+```python
+with storq.open_database(
+    "example.sqlite",
+    transaction_journal="example.storq-journal",
+) as database:
+    with database.transaction(idempotency_key="order-123") as transaction:
+        transaction.execute(
+            "INSERT INTO orders(order_id, total) VALUES (?, ?)",
+            "order-123",
+            42.50,
+        )
+
+    status = database.transaction_status(idempotency_key="order-123")
+    point = database.create_recovery_point("after-order-123")
+    # After restoring the point's backup into a separate candidate:
+    result = database.replay_committed_transactions(candidate, after=point)
+```
+
+The append-only journal uses a checksum chain, flushes records before
+acknowledging a commit, and takes an exclusive writer lock. It does not make
+SQLite and the separate journal one atomic storage operation. If SQLite
+commits but the commit decision cannot be durably appended, Storq raises
+`JournalDecisionError` with `transaction_committed=True` and
+`acknowledged=False`, blocks further writes, and requires operator resolution.
+An intent without a durable decision, a damaged journal, or unsupported replay
+input also blocks replay and further journaled writes.
+
+The strict replay subset accepts only supported deterministic `SELECT`,
+`INSERT`, `UPDATE`, and `DELETE` statements; unsupported functions, SQL
+constructs, triggers, and other unsafe schema features are rejected before
+execution. A replay cursor is committed atomically with each transaction's
+candidate effects, allowing replay to resume without applying a committed
+transaction twice. `after` accepts a transaction sequence or a recovery-point
+manifest containing a sequence fence; replay modifies only the candidate and
+does not verify or promote it.
+
+Journal contents are **not encrypted** and include SQL plus bound values,
+which may contain sensitive data. Protect the journal and its `.lock` file
+accordingly. There is no journal retention or compaction yet, so the file grows
+over time. Checksums detect accidental changes but are not an authentication
+mechanism; the implementation does not guarantee replay of arbitrary SQLite
+SQL, side effects outside SQLite, or writes that bypass the managed connection.
+This is not automatic corruption recovery or a guarantee of physical
+power-loss durability.
+
 ## Evidence workspaces
 
-Phase 4 provides isolated evidence copies for later diagnosis or recovery:
+Evidence workspaces provide isolated evidence copies for later diagnosis or recovery:
 
 ```python
 from pathlib import Path

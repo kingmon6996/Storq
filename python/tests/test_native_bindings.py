@@ -1,6 +1,7 @@
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+import shutil
 
 import pytest
 
@@ -304,6 +305,220 @@ def test_managed_health_policy_rejects_ignored_health_callbacks():
             mode="quick",
             health_check=lambda database: True,
         )
+
+
+def test_transaction_journal_status_and_restart_safe_replay(tmp_path):
+    database = tmp_path / "journal-source.sqlite"
+    journal_path = tmp_path / "journal-source.storq-journal"
+    backup_directory = tmp_path / "journal-backups"
+    candidate = tmp_path / "journal-candidate.sqlite"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, payload BLOB)"
+        )
+        connection.commit()
+
+    with storq.open_database(
+        database, transaction_journal=journal_path
+    ) as managed:
+        transaction = managed.transaction(idempotency_key="first-write")
+        with transaction:
+            transaction.execute(
+                "INSERT INTO items(name, payload) VALUES (?, ?)",
+                "first",
+                b"\x00\xff",
+            )
+            transaction.fetchall("SELECT COUNT(*) FROM items")
+
+        assert managed.transaction_status(
+            idempotency_key="first-write"
+        )["status"] == "committed"
+        with pytest.raises(storq.IdempotencyKeyConflictError):
+            managed.transaction(idempotency_key="first-write").begin()
+
+        managed.execute(
+            "INSERT INTO items(name, payload) VALUES (?, ?)",
+            "second",
+            b"two",
+        )
+        with pytest.raises(RuntimeError, match="rollback"):
+            with managed.transaction() as rolled_back:
+                rolled_back.execute(
+                    "INSERT INTO items(name, payload) VALUES (?, ?)",
+                    "not-committed",
+                    b"no",
+                )
+                raise RuntimeError("rollback")
+
+        checkpoint = managed.create_backup(backup_directory)
+        assert checkpoint["recovery_point"][
+            "highest_committed_transaction_sequence"
+        ] == 2
+        managed.execute(
+            "INSERT INTO items(name, payload) VALUES (?, ?)",
+            "after-checkpoint",
+            b"three",
+        )
+        shutil.copy2(checkpoint["backup"], candidate)
+
+        replay = managed.replay_committed_transactions(
+            candidate, after=checkpoint
+        )
+        assert replay["complete"] is True
+        assert len(replay["replayed_transaction_ids"]) == 1
+        assert replay["rolled_back_transactions_skipped"] == 1
+
+        repeated = managed.replay_committed_transactions(
+            candidate, after=checkpoint
+        )
+        assert repeated["replayed_transaction_ids"] == []
+
+    with closing(sqlite3.connect(candidate)) as connection:
+        rows = connection.execute(
+            "SELECT name, payload FROM items ORDER BY id"
+        ).fetchall()
+    assert rows == [
+        ("first", b"\x00\xff"),
+        ("second", b"two"),
+        ("after-checkpoint", b"three"),
+    ]
+    with storq.open_database(
+        database, transaction_journal=journal_path
+    ) as reopened:
+        assert reopened.transaction_status(
+            idempotency_key="first-write"
+        )["status"] == "committed"
+
+
+def test_transaction_journal_rejects_unsupported_sql_before_execution(tmp_path):
+    database = tmp_path / "journal-unsupported.sqlite"
+    journal_path = tmp_path / "journal-unsupported.storq-journal"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE items (value INTEGER)")
+        connection.commit()
+
+    with storq.open_database(
+        database, transaction_journal=journal_path
+    ) as managed:
+        transaction = managed.transaction()
+        with pytest.raises(storq.JournalTransactionAbortedError):
+            with transaction:
+                with pytest.raises(storq.JournalUnsupportedSQLError):
+                    transaction.execute(
+                        "INSERT INTO items(value) VALUES (random())"
+                    )
+                with pytest.raises(storq.JournalTransactionAbortedError):
+                    transaction.execute(
+                        "INSERT INTO items(value) VALUES (?)", 1
+                    )
+
+        assert managed.transaction_status(
+            transaction_id=transaction.transaction_id
+        )["status"] == "rolled_back"
+        assert managed.fetchone("SELECT COUNT(*) FROM items") == [0]
+
+
+def test_transaction_journal_detects_torn_intent_and_blocks_writes(tmp_path):
+    from storq.managed import _TransactionJournal
+
+    database = tmp_path / "torn.sqlite"
+    journal_path = tmp_path / "torn.storq-journal"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+        connection.commit()
+    journal = _TransactionJournal(journal_path)
+    journal.begin("incomplete-transaction", None)
+    journal.close()
+
+    reopened = _TransactionJournal(journal_path)
+    try:
+        assert reopened.transaction_status(
+            "incomplete-transaction"
+        )["status"] == "uncertain"
+        with pytest.raises(storq.JournalIncompleteError):
+            reopened.begin("later-transaction", None)
+    finally:
+        reopened.close()
+    with storq.open_database(
+        database, transaction_journal=journal_path
+    ) as managed:
+        assert managed.fetchone("SELECT COUNT(*) FROM items") == [0]
+        with pytest.raises(storq.JournalIncompleteError):
+            managed.execute("INSERT INTO items DEFAULT VALUES")
+
+
+def test_journal_decision_failure_reports_committed_unacknowledged_write(
+    tmp_path, monkeypatch,
+):
+    database = tmp_path / "journal-decision-failure.sqlite"
+    journal_path = tmp_path / "journal-decision-failure.storq-journal"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+        connection.commit()
+
+    import storq.managed as managed_module
+
+    original_fsync = managed_module.os.fsync
+    fsync_count = 0
+
+    def fail_commit_decision_fsync(descriptor):
+        nonlocal fsync_count
+        fsync_count += 1
+        if fsync_count == 3:
+            raise OSError("simulated journal decision flush failure")
+        original_fsync(descriptor)
+
+    with storq.open_database(
+        database, transaction_journal=journal_path
+    ) as managed:
+        monkeypatch.setattr(
+            managed_module.os, "fsync", fail_commit_decision_fsync
+        )
+        transaction = managed.transaction()
+        with pytest.raises(storq.JournalDecisionError) as error:
+            with transaction:
+                transaction.execute("INSERT INTO items DEFAULT VALUES")
+
+        assert error.value.transaction_committed is True
+        assert error.value.acknowledged is False
+        assert managed.transaction_status(
+            transaction_id=transaction.transaction_id
+        )["status"] == "committed_unacknowledged"
+        with pytest.raises(storq.JournalIncompleteError):
+            managed.execute("INSERT INTO items DEFAULT VALUES")
+        assert managed.fetchone("SELECT COUNT(*) FROM items") == [1]
+
+
+def test_transaction_journal_rejects_modified_checksum(tmp_path):
+    from storq.managed import _TransactionJournal
+
+    journal_path = tmp_path / "modified.storq-journal"
+    journal = _TransactionJournal(journal_path)
+    journal.begin("known-transaction", None)
+    journal.decide("known-transaction", "rolled_back")
+    journal.close()
+
+    content = journal_path.read_bytes()
+    content = content.replace(b'"outcome":"rolled_back"', b'"outcome":"committed"')
+    journal_path.write_bytes(content)
+    with pytest.raises(storq.JournalCorruptionError):
+        _TransactionJournal(journal_path)
+
+
+def test_transaction_journal_excludes_concurrent_managed_writers(tmp_path):
+    database = tmp_path / "journal-lock.sqlite"
+    journal_path = tmp_path / "journal-lock.storq-journal"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+        connection.commit()
+
+    with storq.open_database(
+        database, transaction_journal=journal_path
+    ):
+        with pytest.raises(storq.JournalInUseError):
+            storq.ManagedSQLiteDatabase(
+                database, transaction_journal=journal_path
+            )
 
 
 def test_read_only_database_diagnosis(tmp_path):
