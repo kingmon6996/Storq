@@ -273,6 +273,11 @@ Exit criteria:
 
 ## Phase 5: Corruption detection and recovery trigger
 
+Status: managed-operation error detection, external SQLite-writer detection,
+and explicit candidate preparation/verification are implemented. Automatic
+health polling, complete raw-file/WAL sidecar change detection, transaction
+replay during candidate preparation, and promotion remain future work.
+
 Add a recovery coordinator for managed connections.
 
 Deliver:
@@ -284,6 +289,23 @@ Deliver:
 - a `RecoveryResult` with status, selected point, elapsed data-loss window,
   verification evidence, and candidate path;
 - a recovery reason and complete action log.
+
+Current implementation notes:
+
+- Corruption or uncertain I/O reported by managed SQLite operations, failed
+  quick/integrity checks, and failed configured post-commit health checks set
+  `recovery_required`.
+- `PRAGMA data_version` is checked around managed statements. A detected write
+  from another SQLite connection sets `inconclusive` and blocks further
+  managed writes.
+- `prepare_recovery_candidate()` is explicit: it selects the latest verified
+  recovery point, restores it to a separate path, runs independent candidate
+  checks, and returns a `RecoveryResult` with evidence and an in-memory action
+  log. It never promotes or modifies the source.
+- A healthy result means no issue was observed or an explicit SQLite check
+  passed; it is not an integrity certification. Raw external file edits and
+  all WAL/sidecar changes are not yet comprehensively detected. Candidate
+  preparation does not replay post-checkpoint journal transactions.
 
 Supported statuses:
 

@@ -124,6 +124,25 @@ future phases.
   may contain sensitive application data; deployments must protect and manage
   its storage externally.
 
+## Recovery detection boundary
+
+- Managed SQL errors indicating corruption or uncertain I/O, and failed
+  explicit health checks, mark the in-memory recovery status as
+  `recovery_required`. This is a detection result, not an automatic repair.
+- Around managed statements Storq compares `PRAGMA data_version` values to
+  detect commits from another SQLite connection. A detected external write
+  marks recovery assumptions `inconclusive` and blocks further managed writes.
+  If the version cannot be read, health is inconclusive unless a separate
+  operation identifies corruption or uncertainty.
+- `prepare_recovery_candidate()` is an explicit operation. It selects the
+  newest verified point, restores it to a new candidate, verifies the
+  candidate, and reports the selected point, elapsed interval, verification
+  evidence, and in-memory action log. It never replaces the source.
+- This phase does not detect every raw database-file edit, validate all WAL
+  sidecars, replay transactions newer than the selected point, or promote a
+  candidate. Those remain limitations or later-phase work. A candidate that
+  passes checks is not proof of semantic correctness.
+
 ## Backup policy
 
 - Backups are explicit or scheduled only when the caller configures a backup

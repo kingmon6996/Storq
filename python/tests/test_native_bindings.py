@@ -770,6 +770,60 @@ def test_verified_backup_restore_writes_distinct_candidate(tmp_path):
             raise AssertionError("Restore attempted to overwrite the source")
 
 
+def test_recovery_trigger_prepares_verified_candidate_without_source_changes(
+    tmp_path,
+):
+    database = tmp_path / "trigger-source.sqlite"
+    backup_directory = tmp_path / "trigger-backups"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+        connection.execute("INSERT INTO items(name) VALUES ('verified')")
+        connection.commit()
+
+    with storq.open_database(database) as managed:
+        point = managed.create_backup(backup_directory)
+
+    damaged = bytearray(database.read_bytes())
+    damaged[0] ^= 0xFF
+    database.write_bytes(damaged)
+    damaged_hash = file_sha256(database)
+
+    with storq.open_database(database) as managed:
+        result = managed.prepare_recovery_candidate(
+            backup_directory=backup_directory
+        )
+
+        assert result.status == "recovery_ready", (
+            result, managed.recovery_action_log
+        )
+        assert result.selected_point["generation"] == point["generation"]
+        assert result.elapsed_data_loss_seconds is not None
+        assert result.verification_evidence["verification"]["status"] == "passed"
+        assert Path(result.candidate_path).is_file()
+        assert file_sha256(database) == damaged_hash
+        assert result.action_log[-1]["action"] == "candidate_verified"
+
+
+def test_external_sqlite_write_marks_managed_recovery_inconclusive(tmp_path):
+    database = tmp_path / "external-change.sqlite"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+        connection.commit()
+
+    with storq.open_database(database) as managed:
+        managed.execute("INSERT INTO items DEFAULT VALUES")
+        with closing(sqlite3.connect(database)) as external:
+            external.execute("INSERT INTO items DEFAULT VALUES")
+            external.commit()
+
+        with pytest.raises(storq.ExternalDatabaseModificationError):
+            managed.execute("INSERT INTO items DEFAULT VALUES")
+        with managed.transaction() as transaction:
+            assert transaction.fetchone("SELECT COUNT(*) FROM items") == [2]
+        assert managed.recovery_result.status == "inconclusive"
+        assert managed.prepare_recovery_candidate().status == "inconclusive"
+
+
 def test_restore_rejects_tampered_backup_generation(tmp_path):
     database = tmp_path / "source.sqlite"
     backup_directory = tmp_path / "backups"

@@ -293,6 +293,40 @@ SQL, side effects outside SQLite, or writes that bypass the managed connection.
 This is not automatic corruption recovery or a guarantee of physical
 power-loss durability.
 
+## Recovery detection and candidate preparation (Phase 5)
+
+Managed connections expose the latest in-memory `recovery_result` and
+`recovery_action_log`. Storq records `recovery_required` when a managed SQLite
+operation reports corruption or an uncertain I/O failure, or when an explicit
+health check fails. A lightweight `PRAGMA data_version` comparison around
+managed operations detects writes committed by other SQLite connections;
+detected external writes mark the result `inconclusive` and block managed
+writes. This check does not detect every raw file edit or replace WAL/sidecar
+validation.
+
+Candidate preparation is explicit and never promotes or overwrites the source:
+
+```python
+with storq.open_database("example.sqlite") as database:
+    result = database.prepare_recovery_candidate(
+        backup_directory="./example-backups",
+        full_integrity=True,
+    )
+
+    if result.status == "recovery_ready":
+        print(result.selected_point["generation"])
+        print(result.candidate_path)
+        print(result.verification_evidence)
+```
+
+`prepare_recovery_candidate()` runs `quick_check`, restores the newest verified
+recovery point to a separate candidate, and independently verifies that
+candidate. A passing result means only that the candidate checks passed; it
+does not prove semantic correctness, replay journaled transactions after the
+point, or establish that no writes bypassed Storq. Candidate replay,
+promotion, and automated recovery policies are later phases. The recovery
+result and action log exist only for the lifetime of the managed Python object.
+
 ## Evidence workspaces
 
 Evidence workspaces provide isolated evidence copies for later diagnosis or recovery:

@@ -55,6 +55,17 @@ class ManagedTransactionRecord:
 
 
 @dataclass(frozen=True)
+class RecoveryResult:
+    status: str
+    reason: str
+    selected_point: dict[str, Any] | None = None
+    elapsed_data_loss_seconds: float | None = None
+    verification_evidence: dict[str, Any] | None = None
+    candidate_path: str | None = None
+    action_log: tuple[dict[str, Any], ...] = ()
+
+
+@dataclass(frozen=True)
 class ManagedHealthPolicy:
     mode: str = "none"
     invariants: tuple[Callable[[ManagedSQLiteDatabase], bool | None], ...] = ()
@@ -191,6 +202,10 @@ class JournalReplayError(TransactionJournalError):
         self.transaction_id = transaction_id
         self.last_replayed_sequence = last_replayed_sequence
         self.cause = cause
+
+
+class ExternalDatabaseModificationError(RuntimeError):
+    """Raised when an external write makes managed recovery assumptions unsafe."""
 
 
 def _journal_json(value: Any) -> bytes:
@@ -837,6 +852,9 @@ class _ManagedSQLiteTransaction:
         try:
             self._transaction.begin()
         except Exception as error:
+            self._database._record_sqlite_failure(
+                error, action="managed_transaction_begin_failed"
+            )
             try:
                 self._database._write_journal_decision(
                     self._transaction_id, "rolled_back"
@@ -856,6 +874,38 @@ class _ManagedSQLiteTransaction:
     def commit(self) -> None:
         if not self._started or not self._transaction.is_active:
             raise RuntimeError("The managed transaction has not begun")
+        self._database._check_external_database_change()
+        if self._database._external_change_detected \
+                and self._database._active_transaction_mutated:
+            transaction_id = self._transaction_id
+            try:
+                self._transaction.rollback()
+            except Exception as error:
+                self._database._record_sqlite_failure(
+                    error, action="managed_transaction_rollback_failed"
+                )
+                self._database._finish_managed_transaction(
+                    transaction_id, "uncertain", str(error)
+                )
+                raise
+            try:
+                self._database._write_journal_decision(
+                    transaction_id, "rolled_back"
+                )
+            except JournalDecisionError:
+                self._database._finish_managed_transaction(
+                    transaction_id, "uncertain",
+                    "External database modification detected",
+                )
+                raise
+            self._database._finish_managed_transaction(
+                transaction_id, "rolled_back",
+                "External database modification detected",
+            )
+            raise ExternalDatabaseModificationError(
+                "The managed transaction was rolled back because another "
+                "connection modified the database"
+            )
         if self._transaction_id in self._database._failed_journal_transactions:
             try:
                 self._transaction.rollback()
@@ -863,6 +913,9 @@ class _ManagedSQLiteTransaction:
                     self._transaction_id, "rolled_back"
                 )
             except Exception as error:
+                self._database._record_sqlite_failure(
+                    error, action="managed_transaction_rollback_failed"
+                )
                 self._database._finish_managed_transaction(
                     self._transaction_id, "uncertain", str(error)
                 )
@@ -877,11 +930,18 @@ class _ManagedSQLiteTransaction:
         try:
             self._transaction.commit()
         except Exception as error:
+            self._database._record_sqlite_failure(
+                error, action="managed_transaction_commit_failed"
+            )
             transaction_id = self._transaction_id
             if self._transaction.is_active:
                 try:
                     self._transaction.rollback()
                 except Exception as rollback_error:
+                    self._database._record_sqlite_failure(
+                        rollback_error,
+                        action="managed_transaction_rollback_failed",
+                    )
                     self._database._mark_journal_blocked(
                         f"Rollback outcome is uncertain: {rollback_error}"
                     )
@@ -948,6 +1008,9 @@ class _ManagedSQLiteTransaction:
         try:
             self._transaction.rollback()
         except Exception as error:
+            self._database._record_sqlite_failure(
+                error, action="managed_transaction_rollback_failed"
+            )
             self._database._mark_journal_blocked(
                 f"Rollback outcome is uncertain: {error}"
             )
@@ -1091,7 +1154,18 @@ class ManagedSQLiteDatabase:
         self._transaction_records: list[ManagedTransactionRecord] = []
         self._next_operation_sequence = 1
         self._active_transaction_id: str | None = None
+        self._active_transaction_mutated = False
         self._running_health_callback = False
+        self._data_version: int | None = None
+        self._external_change_detected = False
+        self._recovery_actions: list[dict[str, Any]] = []
+        self._recovery_result = RecoveryResult(
+            status="healthy",
+            reason=(
+                "No managed issue has been observed; this is not an "
+                "integrity certification."
+            ),
+        )
         if self.recovery_points.mode in {"transaction", "interval"} and (
             not hasattr(_native.SQLiteConnection, "in_transaction")
             or not hasattr(_native.SQLiteConnection, "_statement_is_read_only")
@@ -1130,7 +1204,11 @@ class ManagedSQLiteDatabase:
     def __enter__(self) -> ManagedSQLiteDatabase:
         try:
             self.connection.open()
+            self._initialize_recovery_monitor()
         except BaseException as error:
+            self._record_sqlite_failure(
+                error, action="connection_open_failed"
+            )
             try:
                 self.close()
             except BaseException as cleanup_error:
@@ -1163,6 +1241,117 @@ class ManagedSQLiteDatabase:
     @property
     def health_error(self) -> str:
         return str(getattr(self.connection, "health_error", ""))
+
+    def _record_recovery_state(
+        self,
+        status: str,
+        reason: str,
+        action: str,
+        *,
+        selected_point: dict[str, Any] | None = None,
+        elapsed_data_loss_seconds: float | None = None,
+        verification_evidence: dict[str, Any] | None = None,
+        candidate_path: str | None = None,
+    ) -> RecoveryResult:
+        event = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "action": action,
+            "status": status,
+            "reason": reason,
+        }
+        if candidate_path is not None:
+            event["candidate_path"] = candidate_path
+        if selected_point is not None:
+            event["selected_generation"] = selected_point.get("generation")
+        self._recovery_actions.append(event)
+        self._recovery_result = RecoveryResult(
+            status=status,
+            reason=reason,
+            selected_point=copy.deepcopy(selected_point),
+            elapsed_data_loss_seconds=elapsed_data_loss_seconds,
+            verification_evidence=copy.deepcopy(verification_evidence),
+            candidate_path=candidate_path,
+            action_log=tuple(copy.deepcopy(self._recovery_actions)),
+        )
+        return copy.deepcopy(self._recovery_result)
+
+    def _initialize_recovery_monitor(self) -> None:
+        try:
+            self._data_version = self._read_data_version()
+        except Exception as error:
+            category, uncertain = _error_category(error)
+            status = (
+                "recovery_required"
+                if category in {"sqlite_corruption", "sqlite_io"} or uncertain
+                else "inconclusive"
+            )
+            self._record_recovery_state(
+                status,
+                f"Unable to establish the SQLite external-change baseline: {error}",
+                "monitor_initialization_failed",
+            )
+            return
+        self._record_recovery_state(
+            "healthy",
+            "Connection opened; no integrity certification has been performed.",
+            "connection_opened",
+        )
+
+    def _read_data_version(self) -> int:
+        rows = self.connection.fetchall("PRAGMA data_version")
+        if len(rows) != 1 or len(rows[0]) != 1 \
+                or isinstance(rows[0][0], bool) \
+                or not isinstance(rows[0][0], int):
+            raise RuntimeError("SQLite returned an invalid PRAGMA data_version")
+        return rows[0][0]
+
+    def _check_external_database_change(self) -> None:
+        if self._data_version is None or self._external_change_detected:
+            return
+        try:
+            current_version = self._read_data_version()
+        except Exception as error:
+            category, uncertain = _error_category(error)
+            status = (
+                "recovery_required"
+                if category in {"sqlite_corruption", "sqlite_io"} or uncertain
+                else "inconclusive"
+            )
+            self._data_version = None
+            self._record_recovery_state(
+                status,
+                f"Unable to verify the database change version: {error}",
+                "external_change_check_failed",
+            )
+            return
+        if current_version != self._data_version:
+            self._external_change_detected = True
+            self._record_recovery_state(
+                "inconclusive",
+                "PRAGMA data_version changed outside this managed connection; "
+                "recovery-point assumptions are untrusted.",
+                "external_change_detected",
+            )
+
+    def _record_sqlite_failure(
+        self, error: Exception, *, action: str
+    ) -> None:
+        category, uncertain = _error_category(error)
+        if category not in {"sqlite_corruption", "sqlite_io"} and not uncertain:
+            return
+        self._record_recovery_state(
+            "recovery_required",
+            f"Managed SQLite operation reported {category}: {error}",
+            action,
+        )
+
+    @property
+    def recovery_result(self) -> RecoveryResult:
+        return copy.deepcopy(self._recovery_result)
+
+    @property
+    def recovery_action_log(self) -> tuple[dict[str, Any], ...]:
+        return tuple(copy.deepcopy(self._recovery_actions))
 
     @property
     def operation_history(self) -> tuple[ManagedOperationRecord, ...]:
@@ -1406,6 +1595,15 @@ class ManagedSQLiteDatabase:
         operation: str,
     ):
         category = _sql_category(sql)
+        self._check_external_database_change()
+        mutating = self._is_mutating_statement(sql, category)
+        if self._active_transaction_id is not None and mutating:
+            self._active_transaction_mutated = True
+        if self._external_change_detected and mutating:
+            raise ExternalDatabaseModificationError(
+                "Managed writes are blocked because an external database "
+                "modification made recovery assumptions untrusted"
+            )
         transaction_id = self._active_transaction_id or uuid.uuid4().hex
         was_in_managed_transaction = self._active_transaction_id is not None
         if self._journal is not None \
@@ -1460,7 +1658,9 @@ class ManagedSQLiteDatabase:
                     transaction_id, sql, operation, parameters
                 )
             result = execute(sql, *parameters)
+            self._check_external_database_change()
         except Exception as error:
+            self._record_sqlite_failure(error, action="managed_operation_failed")
             error_category, uncertain = _error_category(error)
             outcome_uncertain = uncertain or not self.is_healthy
             self._replace_operation(
@@ -1555,10 +1755,12 @@ class ManagedSQLiteDatabase:
     ) -> str:
         if self._active_transaction_id is not None:
             raise RuntimeError("A managed transaction is already active")
+        self._check_external_database_change()
         self._ensure_journal_writable()
         if self._journal is not None:
             self._journal.begin(transaction_id, idempotency_key)
         self._active_transaction_id = transaction_id
+        self._active_transaction_mutated = False
         self._transaction_records.append(
             ManagedTransactionRecord(
                 transaction_id=transaction_id,
@@ -1656,6 +1858,7 @@ class ManagedSQLiteDatabase:
                 )
         if self._active_transaction_id == transaction_id:
             self._active_transaction_id = None
+            self._active_transaction_mutated = False
         self._failed_journal_transactions.discard(transaction_id)
 
     def _run_invariants(self, transaction_id: str, transaction) -> None:
@@ -1736,6 +1939,11 @@ class ManagedSQLiteDatabase:
             self.connection._mark_unhealthy(
                 f"Post-commit {check_name} health check failed: {error}"
             )
+            self._record_recovery_state(
+                "recovery_required",
+                f"Post-commit {check_name} health check failed: {error}",
+                "post_commit_health_check_failed",
+            )
             raise PostCommitHealthCheckError(
                 transaction_id, check_name, None, error
             ) from error
@@ -1743,6 +1951,11 @@ class ManagedSQLiteDatabase:
         if not passed:
             self.connection._mark_unhealthy(
                 f"Post-commit {check_name} health check reported: {findings}"
+            )
+            self._record_recovery_state(
+                "recovery_required",
+                f"Post-commit {check_name} health check reported: {findings}",
+                "post_commit_health_check_failed",
             )
             raise PostCommitHealthCheckError(
                 transaction_id, check_name, findings
@@ -1811,12 +2024,20 @@ class ManagedSQLiteDatabase:
                 for row in self.fetchall(f"PRAGMA {check}")
             ]
         except Exception as error:
+            self._record_sqlite_failure(
+                error, action=f"{check}_failed"
+            )
             self.connection._mark_unhealthy(
                 f"SQLite {check} failed: {error}"
             )
             raise
 
         if rows != ["ok"]:
+            self._record_recovery_state(
+                "recovery_required",
+                f"SQLite {check} reported: {'; '.join(rows)}",
+                f"{check}_failed",
+            )
             self.connection._mark_unhealthy(
                 f"SQLite {check} reported: {'; '.join(rows)}"
             )
@@ -2250,6 +2471,205 @@ class ManagedSQLiteDatabase:
             "candidate": str(candidate_path),
             "potential_data_loss_seconds": data_loss_seconds,
         }
+
+    def prepare_recovery_candidate(
+        self,
+        candidate: str | Path | None = None,
+        backup_directory: str | Path | None = None,
+        *,
+        full_integrity: bool = True,
+    ) -> RecoveryResult:
+        if not isinstance(full_integrity, bool):
+            raise TypeError("full_integrity must be a bool")
+        if self._active_transaction_id is not None or self._in_transaction():
+            raise RuntimeError(
+                "A recovery candidate cannot be prepared during a transaction"
+            )
+
+        self._check_external_database_change()
+        if self._external_change_detected:
+            return self._record_recovery_state(
+                "inconclusive",
+                "External database modification or an unreliable change "
+                "baseline prevents safe recovery-point selection.",
+                "recovery_candidate_blocked",
+            )
+        if self._recovery_result.status == "recovery_ready" \
+                and self._recovery_result.candidate_path is not None \
+                and Path(self._recovery_result.candidate_path).is_file():
+            return self.recovery_result
+
+        try:
+            findings = self.quick_check()
+        except Exception as error:
+            self._record_sqlite_failure(
+                error, action="recovery_health_check_failed"
+            )
+            findings = None
+
+        if self._external_change_detected:
+            return self._record_recovery_state(
+                "inconclusive",
+                "An external database modification was detected during "
+                "assessment; recovery-point assumptions are untrusted.",
+                "recovery_candidate_blocked",
+            )
+        if findings == ["ok"] and self._recovery_result.status == "healthy":
+            return self._record_recovery_state(
+                "healthy",
+                "SQLite quick_check passed; no recovery candidate is needed.",
+                "recovery_assessment",
+            )
+        if self._recovery_result.status not in {
+            "recovery_required", "recovery_failed"
+        }:
+            return self._record_recovery_state(
+                "inconclusive",
+                "The database could not be classified as healthy or damaged; "
+                "no recovery candidate was prepared.",
+                "recovery_assessment_inconclusive",
+            )
+        if self._external_change_detected:
+            return self._record_recovery_state(
+                "inconclusive",
+                "An external database modification was detected during "
+                "assessment; recovery-point assumptions are untrusted.",
+                "recovery_candidate_blocked",
+            )
+
+        try:
+            source_hash_before = file_sha256(self.path)
+            plan = self.plan_restore(backup_directory)
+        except Exception as error:
+            return self._record_recovery_state(
+                "recovery_failed",
+                f"Unable to select a verified recovery point: {error}",
+                "recovery_point_selection_failed",
+            )
+        if plan["status"] != "ready":
+            return self._record_recovery_state(
+                "recovery_failed",
+                str(plan["reason"]),
+                "recovery_point_selection_failed",
+            )
+
+        candidate_path = Path(candidate).expanduser().resolve(strict=False) \
+            if candidate is not None else self.path.with_name(
+                f"{self.path.name}.recovery-{uuid.uuid4().hex}.sqlite"
+            ).resolve(strict=False)
+        if candidate_path == self.path.resolve(strict=False):
+            raise ValueError("Recovery candidate must differ from the source database")
+
+        self._record_recovery_state(
+            "recovery_required",
+            "Restoring the latest verified recovery point to a separate candidate.",
+            "candidate_restore_started",
+            candidate_path=str(candidate_path),
+        )
+        try:
+            restored = self.restore_backup_to(
+                candidate_path,
+                backup_directory,
+                full_integrity=full_integrity,
+            )
+            if restored.get("status") != "restored":
+                return self._record_recovery_state(
+                    "recovery_failed",
+                    str(restored.get("reason", "Recovery candidate restore failed.")),
+                    "candidate_restore_failed",
+                    candidate_path=str(candidate_path),
+                )
+            self._check_external_database_change()
+            verification = self.verify_recovered_candidate(
+                candidate_path,
+                full_integrity=full_integrity,
+                check_foreign_keys=True,
+            )
+            self._check_external_database_change()
+            source_hash_after = file_sha256(self.path)
+        except Exception as error:
+            return self._record_recovery_state(
+                "recovery_failed",
+                f"Recovery candidate creation or verification failed: {error}",
+                "candidate_preparation_failed",
+                candidate_path=str(candidate_path),
+            )
+
+        selected_point = next(
+            (
+                point for point in self.list_verified_backups(backup_directory)
+                if point.get("generation") == restored.get("selected_generation")
+            ),
+            None,
+        )
+        evidence = {
+            "restore": restored,
+            "verification": verification,
+            "source_hash_before": source_hash_before,
+            "source_hash_after": source_hash_after,
+            "external_change_monitor": (
+                "available" if self._data_version is not None else "unavailable"
+            ),
+        }
+        if self._external_change_detected \
+                or source_hash_before != source_hash_after:
+            self._external_change_detected = True
+            return self._record_recovery_state(
+                "inconclusive",
+                "The source database changed while preparing the candidate; "
+                "external modifications make the result untrusted.",
+                "source_change_during_recovery",
+                selected_point=selected_point,
+                elapsed_data_loss_seconds=restored.get(
+                    "potential_data_loss_seconds"
+                ),
+                verification_evidence=evidence,
+                candidate_path=str(candidate_path),
+            )
+        if selected_point is None:
+            return self._record_recovery_state(
+                "recovery_failed",
+                "The restored candidate no longer has a matching verified "
+                "recovery-point manifest.",
+                "recovery_point_manifest_missing",
+                elapsed_data_loss_seconds=restored.get(
+                    "potential_data_loss_seconds"
+                ),
+                verification_evidence=evidence,
+                candidate_path=str(candidate_path),
+            )
+        if verification["status"] != "passed":
+            return self._record_recovery_state(
+                "recovery_failed",
+                "The restored candidate did not pass independent verification.",
+                "candidate_verification_failed",
+                selected_point=selected_point,
+                elapsed_data_loss_seconds=restored.get(
+                    "potential_data_loss_seconds"
+                ),
+                verification_evidence=evidence,
+                candidate_path=str(candidate_path),
+            )
+        reason = (
+            "A separate candidate was restored and passed independent "
+            "verification; the source database was not changed."
+        )
+        if self._data_version is None:
+            reason += (
+                " External SQLite-writer monitoring was unavailable during "
+                "assessment."
+            )
+        return self._record_recovery_state(
+            "recovery_ready",
+            reason,
+            "candidate_verified",
+            selected_point=selected_point,
+            elapsed_data_loss_seconds=restored.get(
+                "potential_data_loss_seconds"
+            ),
+            verification_evidence=evidence,
+            candidate_path=str(candidate_path),
+        )
 
     def restore_backup_to(self, candidate: str | Path,
                           backup_directory: str | Path | None = None,
