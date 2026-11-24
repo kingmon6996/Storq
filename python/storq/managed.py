@@ -3301,6 +3301,188 @@ class ManagedSQLiteDatabase:
         )
         return result
 
+    def verify_recovery_independently(
+        self,
+        candidate: str | Path,
+        *,
+        evidence_root: str | Path | None = None,
+        full_integrity: bool = True,
+        check_foreign_keys: bool = True,
+        include_wal: bool = True,
+        maximum_pages: int = 100000,
+        maximum_frames: int = 1000000,
+        invariants: tuple[Callable[[dict[str, Any]], bool | None], ...] = (),
+    ) -> dict[str, Any]:
+        if self.is_open:
+            raise RuntimeError(
+                "Close the managed connection before independent verification"
+            )
+        if not isinstance(full_integrity, bool):
+            raise TypeError("full_integrity must be a bool")
+        if not isinstance(check_foreign_keys, bool):
+            raise TypeError("check_foreign_keys must be a bool")
+        if not isinstance(include_wal, bool):
+            raise TypeError("include_wal must be a bool")
+        if isinstance(maximum_pages, bool) or not isinstance(
+            maximum_pages, int
+        ) or maximum_pages < 1:
+            raise ValueError("maximum_pages must be a positive integer")
+        if isinstance(maximum_frames, bool) or not isinstance(
+            maximum_frames, int
+        ) or maximum_frames < 1:
+            raise ValueError("maximum_frames must be a positive integer")
+        if not isinstance(invariants, tuple) or not all(
+            callable(invariant) for invariant in invariants
+        ):
+            raise ValueError("invariants must be a tuple of callables")
+
+        candidate_path = Path(candidate).expanduser().resolve(strict=False)
+        source_path = self.path.resolve(strict=False)
+        if candidate_path == source_path:
+            raise ValueError("Candidate must differ from the source database")
+
+        from .evidence import create_evidence_workspace
+        from .diagnosis import diagnose_database
+
+        workspace = create_evidence_workspace(
+            source_path,
+            evidence_root if evidence_root is not None else
+            source_path.with_name(source_path.name + ".storq-evidence"),
+        )
+        workspace.record(
+            "independent_verification_started",
+            candidate=str(candidate_path),
+        )
+
+        limitations: list[str] = []
+        try:
+            source_diagnosis = diagnose_database(
+                workspace.evidence,
+                include_wal=include_wal,
+                maximum_pages=maximum_pages,
+                maximum_frames=maximum_frames,
+            )
+        except Exception as error:
+            source_diagnosis = {
+                "status": "inconclusive",
+                "error": str(error),
+            }
+            limitations.append(
+                "Source evidence diagnosis could not complete."
+            )
+        try:
+            candidate_diagnosis = diagnose_database(
+                candidate_path,
+                include_wal=include_wal,
+                maximum_pages=maximum_pages,
+                maximum_frames=maximum_frames,
+            )
+        except Exception as error:
+            candidate_diagnosis = {
+                "status": "inconclusive",
+                "error": str(error),
+            }
+            limitations.append(
+                "Candidate diagnosis could not complete."
+            )
+
+        candidate_verification = self.verify_recovered_candidate(
+            candidate_path,
+            full_integrity=full_integrity,
+            check_foreign_keys=check_foreign_keys,
+        )
+
+        invariant_results: list[dict[str, Any]] = []
+        for index, invariant in enumerate(invariants):
+            try:
+                result = invariant(candidate_verification)
+                passed = result is not False
+                invariant_results.append({
+                    "index": index,
+                    "status": "passed" if passed else "failed",
+                    "result": result,
+                })
+            except Exception as error:
+                invariant_results.append({
+                    "index": index,
+                    "status": "failed",
+                    "error": str(error),
+                })
+
+        status = "passed"
+        if candidate_verification["status"] != "passed":
+            status = "failed"
+        if any(item["status"] == "failed" for item in invariant_results):
+            status = "failed"
+        source_incomplete = (
+            source_diagnosis.get("status") == "inconclusive"
+            if isinstance(source_diagnosis, dict)
+            and "status" in source_diagnosis
+            else (
+                isinstance(source_diagnosis, dict)
+                and (
+                    not source_diagnosis.get("pages", {}).get(
+                        "complete_analysis", False
+                    )
+                    or not source_diagnosis.get("format", {}).get(
+                        "structure_valid", False
+                    )
+                )
+            )
+        )
+        candidate_incomplete = (
+            candidate_diagnosis.get("status") == "inconclusive"
+            if isinstance(candidate_diagnosis, dict)
+            and "status" in candidate_diagnosis
+            else (
+                isinstance(candidate_diagnosis, dict)
+                and (
+                    not candidate_diagnosis.get("pages", {}).get(
+                        "complete_analysis", False
+                    )
+                    or not candidate_diagnosis.get("format", {}).get(
+                        "structure_valid", False
+                    )
+                )
+            )
+        )
+        if source_incomplete or candidate_incomplete:
+            if status == "passed":
+                status = "inconclusive"
+
+        source_hash = file_sha256(source_path)
+        evidence_hash = file_sha256(workspace.evidence)
+        candidate_hash = file_sha256(candidate_path)
+        report = {
+            "schema_version": 1,
+            "status": status,
+            "source": str(source_path),
+            "candidate": str(candidate_path),
+            "source_hash": source_hash,
+            "candidate_hash": candidate_hash,
+            "evidence": workspace.to_dict(),
+            "evidence_hash": evidence_hash,
+            "source_diagnosis": source_diagnosis,
+            "candidate_diagnosis": candidate_diagnosis,
+            "candidate_verification": candidate_verification,
+            "application_invariants": invariant_results,
+            "limitations": (
+                limitations
+                + candidate_verification["limitations"]
+            ),
+            "observed_at": datetime.now(timezone.utc).isoformat(),
+        }
+        report_entry = workspace.write_verification_report(report)
+        report["report"] = report_entry
+        workspace.record(
+            "independent_verification_completed",
+            status=status,
+            report=report_entry["report"],
+            source_hash=source_hash,
+            candidate_hash=candidate_hash,
+        )
+        return report
+
     def promote_recovered_candidate(
         self,
         candidate: str | Path,
@@ -3310,6 +3492,7 @@ class ManagedSQLiteDatabase:
         rollback_directory: str | Path | None = None,
         preserve_damage: bool = True,
         recovery_result: dict[str, Any] | None = None,
+        independent_verification: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if self.is_open:
             raise RuntimeError(
@@ -3324,6 +3507,25 @@ class ManagedSQLiteDatabase:
             raise FileNotFoundError(f"Recovered candidate does not exist: {candidate_path}")
         if not isinstance(preserve_damage, bool):
             raise TypeError("preserve_damage must be a bool")
+        if independent_verification is not None:
+            if not isinstance(independent_verification, dict):
+                raise TypeError(
+                    "independent_verification must be a verification report"
+                )
+            if independent_verification.get("status") != "passed":
+                return {
+                    "status": "blocked",
+                    "promoted": False,
+                    "candidate": str(candidate_path),
+                    "source": str(source_path),
+                    "verification": None,
+                    "rollback": None,
+                    "limitations": [
+                        "Promotion blocked until independent verification "
+                        "passes.",
+                        *independent_verification.get("limitations", []),
+                    ],
+                }
         if recovery_result is not None:
             if not isinstance(recovery_result, dict):
                 raise TypeError("recovery_result must be a recovery result dictionary")

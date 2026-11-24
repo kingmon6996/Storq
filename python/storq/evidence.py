@@ -149,6 +149,38 @@ class EvidenceWorkspace:
     def to_dict(self) -> dict[str, Any]:
         return dict(self.manifest)
 
+    def write_verification_report(
+        self,
+        report: Mapping[str, Any],
+        filename: str = "verification-report.json",
+    ) -> dict[str, Any]:
+        if not filename or Path(filename).name != filename:
+            raise ValueError("Report filename must be a plain filename")
+        report_path = self.workspace / filename
+        if report_path.exists():
+            raise FileExistsError(
+                f"Verification report already exists: {report_path}"
+            )
+        if not _is_within(report_path.resolve(strict=False), self.workspace.resolve()):
+            raise ValueError("Verification report must remain in evidence workspace")
+        report_path.write_text(
+            json.dumps(dict(report), indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        report_hash = file_sha256(report_path)
+        result = {
+            "report": str(report_path.resolve()),
+            "sha256": report_hash,
+            "status": dict(report).get("status", "inconclusive"),
+        }
+        self.record(
+            "verification_report_written",
+            report=str(report_path.resolve()),
+            sha256=report_hash,
+            status=result["status"],
+        )
+        return result
+
 
 def create_evidence_workspace(
     source: str | Path,

@@ -351,6 +351,38 @@ recorded in a JSON manifest plus append-only JSONL action log. Candidate paths
 must remain inside the workspace and use plain filenames. Evidence verification
 detects source changes and evidence corruption; it does not repair data.
 
+## Phase 9: independent verification reports
+
+Evidence workspaces can publish a hashed JSON verification report:
+
+```python
+report_entry = workspace.write_verification_report({
+    "status": "passed",
+    "source_hash": storq.file_sha256("damaged.sqlite"),
+    "candidate_hash": storq.file_sha256("candidate.sqlite"),
+    "candidate_verification": {"status": "passed"},
+    "limitations": [],
+})
+print(report_entry["report"], report_entry["sha256"])
+```
+
+Promotion can require this report:
+
+```python
+database.close()
+promotion = database.promote_recovered_candidate(
+    "candidate.sqlite",
+    independent_verification={
+        "status": "passed",
+        "limitations": [],
+    },
+)
+```
+
+An independent report is only accepted when `status="passed"`. `inconclusive`
+or `failed` reports block promotion. The report is not proof of semantic
+correctness or complete reconstruction.
+
 ## Read-only database diagnosis
 
 Phase 5 combines format, bounded page, and optional SQLite WAL analysis:

@@ -1032,6 +1032,67 @@ def test_phase7_restore_replays_once_and_blocks_incomplete_promotion(tmp_path):
         assert blocked["status"] == "blocked"
 
 
+def test_independent_verification_uses_evidence_workspace(tmp_path):
+    source = tmp_path / "independent-source.sqlite"
+    candidate = tmp_path / "independent-candidate.sqlite"
+    evidence_root = tmp_path / "independent-evidence"
+    with closing(sqlite3.connect(source)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+        connection.execute("INSERT INTO items(name) VALUES ('safe')")
+        connection.commit()
+    with closing(sqlite3.connect(candidate)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+        connection.execute("INSERT INTO items(name) VALUES ('safe')")
+        connection.commit()
+
+    with storq.open_database(source) as managed:
+        managed.close()
+    with storq.open_database(source) as managed:
+        managed.close()
+        report = storq.create_evidence_workspace(
+            source,
+            evidence_root,
+        )
+        verification = report.verify()
+        assert verification["source_unchanged"] is True
+        assert verification["evidence_valid"] is True
+        report_entry = report.write_verification_report(
+            {
+                "status": "passed",
+                "source_hash": file_sha256(source),
+                "candidate_hash": file_sha256(candidate),
+            }
+        )
+        assert Path(report_entry["report"]).is_file()
+        assert len(report_entry["sha256"]) == 64
+
+    blocked = report
+    assert blocked.verify()["source_unchanged"] is True
+
+
+def test_independent_report_blocks_promotion(tmp_path):
+    source = tmp_path / "independent-promotion-source.sqlite"
+    candidate = tmp_path / "independent-promotion-candidate.sqlite"
+    with closing(sqlite3.connect(source)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+        connection.commit()
+    with closing(sqlite3.connect(candidate)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+        connection.commit()
+
+    with storq.open_database(source) as managed:
+        managed.close()
+        promotion = managed.promote_recovered_candidate(
+            candidate,
+            independent_verification={
+                "status": "inconclusive",
+                "limitations": ["Independent format analysis incomplete."],
+            },
+        )
+        assert promotion["promoted"] is False
+        assert promotion["status"] == "blocked"
+
+
 def test_recovery_verification_and_explicit_promotion(tmp_path):
     database = tmp_path / "source.sqlite"
     backup_directory = tmp_path / "backups"

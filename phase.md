@@ -460,6 +460,12 @@ Exit criteria:
 
 ## Phase 9: Independent verification
 
+Status: evidence workspaces can write and hash append-only verification
+reports, and candidate promotion can accept a separate independent verification
+report that must pass. Existing format/page/WAL diagnosis and SQLite candidate
+checks feed this boundary. Native rebuild/API coverage remains required for
+complete independent page and health verification.
+
 Make recovery verification independent of the database operation that detected
 damage.
 

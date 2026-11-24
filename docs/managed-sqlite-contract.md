@@ -214,6 +214,11 @@ future phases.
   a verified candidate with complete replay and an explicitly closed managed
   connection; `fail_closed` blocks managed writes. The default and observation
   policies never replace the source.
+- Phase 9 evidence workspaces can write machine-readable verification reports
+  with SHA-256 hashes and append-only action logs. A supplied independent
+  report must have `status="passed"` before promotion; inconclusive or failed
+  reports block promotion. Reports distinguish observations from limitations
+  and do not claim reconstruction or semantic correctness.
 
 ## Phase 1 decision summary
 
