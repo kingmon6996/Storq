@@ -770,6 +770,59 @@ def test_verified_backup_restore_writes_distinct_candidate(tmp_path):
             raise AssertionError("Restore attempted to overwrite the source")
 
 
+def test_wal_snapshot_manifest_reports_hashed_sidecars_and_standalone_backup(
+    tmp_path,
+):
+    database = tmp_path / "wal-source.sqlite"
+    backup_directory = tmp_path / "wal-backups"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+        connection.execute("INSERT INTO items(name) VALUES ('wal-row')")
+        connection.commit()
+        connection.execute("PRAGMA wal_autocheckpoint=0")
+
+    with storq.open_database(database) as managed:
+        managed.execute("INSERT INTO items(name) VALUES ('managed-wal-row')")
+        point = managed.create_backup(backup_directory)
+
+    assert point["journal_mode"] == "wal"
+    assert point["backup_sidecar_state"]["present_suffixes"] == []
+    assert {item["suffix"] for item in point["source_sidecars"]} == {
+        "-wal", "-shm", "-journal"
+    }
+    assert all(
+        "sha256" in item if item["present"] else "sha256" not in item
+        for item in point["source_sidecars"]
+    )
+    with closing(sqlite3.connect(point["backup"])) as backup:
+        assert backup.execute(
+            "SELECT name FROM items ORDER BY name"
+        ).fetchall() == [("managed-wal-row",), ("wal-row",)]
+
+
+def test_candidate_sidecar_blocks_verification(tmp_path):
+    database = tmp_path / "candidate-sidecar-source.sqlite"
+    candidate = tmp_path / "candidate-sidecar.sqlite"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+        connection.commit()
+    with closing(sqlite3.connect(candidate)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+        connection.commit()
+    candidate.with_name(candidate.name + "-wal").write_bytes(b"untrusted")
+
+    with storq.open_database(database) as managed:
+        verification = managed.verify_recovered_candidate(candidate)
+
+    assert verification["status"] == "failed"
+    assert verification["candidate_sidecar_state"]["wal_present"] is True
+    assert any(
+        "sidecars" in limitation
+        for limitation in verification["limitations"]
+    )
+
+
 def test_recovery_trigger_prepares_verified_candidate_without_source_changes(
     tmp_path,
 ):
@@ -841,6 +894,68 @@ def test_restore_rejects_tampered_backup_generation(tmp_path):
         plan = managed.plan_restore(backup_directory)
         assert plan["status"] == "incomplete"
         assert plan["selected_generation"] is None
+
+
+def test_phase7_restore_replays_once_and_blocks_incomplete_promotion(tmp_path):
+    database = tmp_path / "phase7-source.sqlite"
+    journal_path = tmp_path / "phase7.storq-journal"
+    backup_directory = tmp_path / "phase7-backups"
+    candidate = tmp_path / "phase7-candidate.sqlite"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)"
+        )
+        connection.execute("INSERT INTO items(name) VALUES ('before')")
+        connection.commit()
+
+    with storq.open_database(
+        database, transaction_journal=journal_path
+    ) as managed:
+        point = managed.create_backup(backup_directory)
+        with managed.transaction(idempotency_key="phase7-after") as transaction:
+            transaction.execute(
+                "INSERT INTO items(name) VALUES (?)",
+                "after",
+            )
+
+        result = managed.restore_recovery_candidate(
+            point,
+            candidate,
+            full_integrity=True,
+            check_foreign_keys=True,
+        )
+
+        assert result["status"] == "passed"
+        assert result["complete"] is True
+        assert result["replay"]["replayed_transaction_ids"]
+        with closing(sqlite3.connect(candidate)) as recovered:
+            rows = recovered.execute(
+                "SELECT name FROM items ORDER BY name"
+            ).fetchall()
+        assert rows == [("after",), ("before",)]
+
+        repeated = managed.replay_committed_transactions(
+            candidate,
+            after=point,
+        )
+        assert repeated["complete"] is True
+        assert repeated["replayed_transaction_ids"] == []
+        with closing(sqlite3.connect(candidate)) as recovered:
+            rows = recovered.execute(
+                "SELECT name FROM items ORDER BY name"
+            ).fetchall()
+        assert rows == [("after",), ("before",)]
+
+        managed.close()
+        blocked = managed.promote_recovered_candidate(
+            candidate,
+            recovery_result={
+                "status": "failed",
+                "complete": False,
+            },
+        )
+        assert blocked["promoted"] is False
+        assert blocked["status"] == "blocked"
 
 
 def test_recovery_verification_and_explicit_promotion(tmp_path):

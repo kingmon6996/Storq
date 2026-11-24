@@ -328,6 +328,13 @@ Exit criteria:
 
 ## Phase 6: WAL, sidecar, and point-in-time handling
 
+Status: snapshot manifest inventory now records sidecar hashes and journal
+mode, snapshot creation fences `PRAGMA data_version`, restore rejects existing
+candidate sidecars, verification rejects candidate sidecars, and explicit
+promotion preserves/removes/restores WAL/SHM/rollback sidecars. Live cross-process
+sidecar consistency monitoring and journal/sidecar replay after promotion
+remain open.
+
 Handle SQLite WAL and rollback-journal state safely.
 
 Deliver:
@@ -353,6 +360,11 @@ Exit criteria:
 - a recovery point's transaction sequence agrees with the journal replay fence.
 
 ## Phase 7: Candidate restore and explicit promotion
+
+Status: explicit candidate restore/replay/verification and guarded promotion
+are implemented. Promotion requires a complete replay result when journaling
+is enabled and preserves main-source rollback plus source-sidecar rollback
+copies. It remains an explicit operation and does not occur automatically.
 
 Complete the current backup restore foundation.
 

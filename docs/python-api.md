@@ -428,6 +428,14 @@ candidate path. It refuses to use the source as the candidate and never
 modifies the source. This is a restore candidate, not automatic promotion or
 salvage.
 
+The backup manifest reports the active journal mode and hashes present source
+`-wal`, `-shm`, and `-journal` sidecars. Sidecar hashes are inventory evidence;
+they are not copied into a candidate. Restoring candidates and promoting them
+only use the standalone SQLite snapshot. Candidate verification rejects any
+WAL/SHM/rollback-journal sidecar beside the candidate. Explicit promotion
+preserves source sidecars alongside the rollback and restores them if promotion
+fails.
+
 ## Phase 7: verify and explicitly promote
 
 Verification is independent of restore execution:
@@ -453,6 +461,32 @@ that fail SQLite integrity or foreign-key checks. After verification, Storq
 copies the original source to a rollback file, removes live `-wal`/`-shm`
 sidecars, promotes the candidate as the new source, and retains a rollback
 manifest. Promotion is explicit and never replaces a failed candidate.
+
+When transaction journaling is enabled, restore the selected point with the
+explicit Phase 7 workflow so replay and verification are represented together:
+
+```python
+point = database.create_recovery_point("before-recovery")
+candidate = database.restore_recovery_candidate(
+    point,
+    "recovered.sqlite",
+)
+
+if candidate["status"] == "passed":
+    database.close()
+    promotion = database.promote_recovered_candidate(
+        "recovered.sqlite",
+        rollback_directory="./rollbacks",
+        preserve_damage=True,
+        recovery_result=candidate,
+    )
+```
+
+`restore_recovery_candidate()` restores from the point backup, replays later
+acknowledged replay-safe transactions, and verifies the resulting candidate.
+`promote_recovered_candidate()` refuses an incomplete replay result. It retains
+a rollback and, when `preserve_damage=True`, also archives the pre-promotion
+source and sidecars.
 
 ### Storq format and record operations
 

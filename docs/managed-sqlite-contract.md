@@ -151,6 +151,12 @@ future phases.
   equivalent) so the backup is consistent while the source is active,
   including WAL mode. A raw copy of only the live main database file is not a
   supported backup method.
+- Active source state records `journal_mode` and hashes all present WAL,
+  SHM, and rollback-journal sidecars in manifests. Sidecar metadata is
+  evidence only; it is never copied as an independent database state.
+- Snapshot creation rejects `OFF` and `MEMORY` journal modes and fences
+  `PRAGMA data_version` before and after native snapshot creation. A change
+  during snapshot creation blocks the backup as untrusted.
 - Write each backup to a new generation. Verify it by reopening read-only and
   running at least `quick_check`; make full integrity verification
   configurable. A failed or interrupted backup is not marked verified and
@@ -189,6 +195,20 @@ future phases.
 - Promotion is an explicit caller/application operation after verification.
   It must account for open connections and WAL/SHM sidecars and retain a
   rollback path. Storq does not silently switch or replace the source.
+- Candidate restore copies only a standalone verified backup. Raw source
+  WAL, SHM, or rollback-journal files are not copied into the candidate.
+  Candidate verification rejects a candidate with any such sidecar.
+- Promotion preserves copies of source WAL, SHM, and rollback-journal sidecars
+  beside the main-file rollback, removes source/candidate sidecars before
+  replacement, and restores copied sidecars if promotion fails.
+- Phase 7 provides `restore_recovery_candidate()` to restore a selected point,
+  replay later acknowledged transactions, and verify the candidate. The returned
+  result must be complete before promotion when a transaction journal is active.
+- `promote_recovered_candidate()` accepts explicit `preserve_damage` and
+  `recovery_result` inputs. It blocks incomplete replay/verification results,
+  requires the managed connection to be closed, creates a source rollback,
+  optionally archives the damaged source and sidecars, and never promotes
+  automatically.
 
 ## Phase 1 decision summary
 

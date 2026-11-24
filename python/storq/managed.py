@@ -1087,8 +1087,36 @@ def _sidecar_inventory(database_path: Path) -> list[dict[str, Any]]:
             item["present"] = path.is_file()
             item["size"] = stat.st_size
             item["modified_ns"] = stat.st_mtime_ns
+            if item["present"]:
+                item["sha256"] = file_sha256(path)
         inventory.append(item)
     return inventory
+
+
+def _remove_sqlite_sidecars(database_path: Path) -> None:
+    for suffix in ("-wal", "-shm", "-journal"):
+        Path(str(database_path) + suffix).unlink(missing_ok=True)
+
+
+def _sidecar_state(database_path: Path) -> dict[str, Any]:
+    sidecars = _sidecar_inventory(database_path)
+    present = [item for item in sidecars if item["present"]]
+    return {
+        "sidecars": sidecars,
+        "present_suffixes": [item["suffix"] for item in present],
+        "wal_present": any(
+            item["suffix"] == "-wal" and item["present"]
+            for item in sidecars
+        ),
+        "shm_present": any(
+            item["suffix"] == "-shm" and item["present"]
+            for item in sidecars
+        ),
+        "rollback_journal_present": any(
+            item["suffix"] == "-journal" and item["present"]
+            for item in sidecars
+        ),
+    }
 
 
 def _utc_datetime(value: str) -> datetime:
@@ -2123,6 +2151,7 @@ class ManagedSQLiteDatabase:
 
         snapshot = _native.SQLiteSnapshot()
         try:
+            source_data_version_before = self._read_data_version()
             journal_mode_rows = self.fetchone("PRAGMA journal_mode")
             if not journal_mode_rows:
                 raise RuntimeError("Unable to determine SQLite journal mode")
@@ -2133,6 +2162,12 @@ class ManagedSQLiteDatabase:
                 )
 
             snapshot.create(request)
+            source_data_version_after = self._read_data_version()
+            if source_data_version_before != source_data_version_after:
+                raise ExternalDatabaseModificationError(
+                    "The source data_version changed while creating the "
+                    "recovery snapshot"
+                )
             with closing(sqlite3.connect(
                 f"{temporary.resolve().as_uri()}?mode=ro",
                 uri=True,
@@ -2160,6 +2195,7 @@ class ManagedSQLiteDatabase:
             backup_stat = backup.stat()
             backup_hash = file_sha256(backup)
             created_at = datetime.now(timezone.utc).isoformat()
+            source_sidecars = _sidecar_inventory(source_path)
             manifest = {
                 "schema_version": 2,
                 "generation": generation,
@@ -2167,7 +2203,15 @@ class ManagedSQLiteDatabase:
                 "source_identity": source_identity,
                 "source_hash": source_identity["main_file_sha256"],
                 "source_size": source_stat.st_size,
-                "source_sidecars": _sidecar_inventory(source_path),
+                "source_sidecars": source_sidecars,
+                "source_sidecar_state": _sidecar_state(source_path),
+                "backup_sidecar_state": {
+                    "sidecars": [],
+                    "present_suffixes": [],
+                    "wal_present": False,
+                    "shm_present": False,
+                    "rollback_journal_present": False,
+                },
                 "backup": str(backup.resolve()),
                 "backup_inventory": {
                     "path": str(backup.resolve()),
@@ -2349,7 +2393,7 @@ class ManagedSQLiteDatabase:
                         entry["transaction_id"], last_sequence, error
                     ) from error
 
-        return {
+        result = {
             "status": "complete",
             "complete": True,
             "candidate": str(candidate_path),
@@ -2359,6 +2403,15 @@ class ManagedSQLiteDatabase:
             "replayed_transaction_ids": replayed_ids,
             "rolled_back_transactions_skipped": skipped_rollback_count,
         }
+        replay_path = candidate_path.with_suffix(
+            candidate_path.suffix + ".storq-replay.json"
+        )
+        replay_path.write_text(
+            json.dumps(result, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        result["replay_evidence"] = str(replay_path.resolve())
+        return result
 
     def _verified_backup_entries(
         self,
@@ -2457,6 +2510,12 @@ class ManagedSQLiteDatabase:
             raise FileExistsError(
                 f"Restore candidate already exists: {candidate_path}"
             )
+        for suffix in ("-wal", "-shm", "-journal"):
+            if Path(str(candidate_path) + suffix).exists():
+                raise FileExistsError(
+                    f"Restore candidate sidecar already exists: "
+                    f"{candidate_path}{suffix}"
+                )
 
         created_at = datetime.fromisoformat(selected["created_at"])
         data_loss_seconds = max(
@@ -2580,6 +2639,38 @@ class ManagedSQLiteDatabase:
                     candidate_path=str(candidate_path),
                 )
             self._check_external_database_change()
+            selected_point = next(
+                (
+                    point for point in self.list_verified_backups(
+                        backup_directory
+                    )
+                    if point.get("generation")
+                    == restored.get("selected_generation")
+                ),
+                None,
+            )
+            replay = None
+            if selected_point is None:
+                return self._record_recovery_state(
+                    "recovery_failed",
+                    "The restored candidate has no matching verified "
+                    "recovery-point manifest.",
+                    "recovery_point_manifest_missing",
+                    candidate_path=str(candidate_path),
+                )
+            if self._journal is not None:
+                replay = self.replay_committed_transactions(
+                    candidate_path,
+                    after=selected_point,
+                )
+                if replay.get("complete") is not True:
+                    return self._record_recovery_state(
+                        "recovery_failed",
+                        "Post-checkpoint transaction replay did not complete.",
+                        "candidate_replay_failed",
+                        selected_point=selected_point,
+                        candidate_path=str(candidate_path),
+                    )
             verification = self.verify_recovered_candidate(
                 candidate_path,
                 full_integrity=full_integrity,
@@ -2604,6 +2695,7 @@ class ManagedSQLiteDatabase:
         )
         evidence = {
             "restore": restored,
+            "replay": replay,
             "verification": verification,
             "source_hash_before": source_hash_before,
             "source_hash_after": source_hash_after,
@@ -2671,6 +2763,167 @@ class ManagedSQLiteDatabase:
             candidate_path=str(candidate_path),
         )
 
+    def restore_recovery_candidate(
+        self,
+        point: dict[str, Any],
+        candidate: str | Path,
+        *,
+        full_integrity: bool = True,
+        check_foreign_keys: bool = True,
+    ) -> dict[str, Any]:
+        if not isinstance(point, dict):
+            raise TypeError("point must be a recovery-point manifest")
+        if not isinstance(full_integrity, bool):
+            raise TypeError("full_integrity must be a bool")
+        if not isinstance(check_foreign_keys, bool):
+            raise TypeError("check_foreign_keys must be a bool")
+        if self._active_transaction_id is not None or self._in_transaction():
+            raise RuntimeError(
+                "A recovery candidate cannot be restored during a transaction"
+            )
+        if self._external_change_detected:
+            return {
+                "status": "blocked",
+                "complete": False,
+                "candidate": None,
+                "verification": None,
+                "replay": None,
+                "limitations": [
+                    "Recovery is blocked while external database modification "
+                    "or an unreliable change baseline is detected."
+                ],
+            }
+
+        candidate_path = Path(candidate).expanduser().resolve(strict=False)
+        if candidate_path == self.path.resolve(strict=False):
+            raise ValueError("Recovery candidate must differ from the source database")
+        if candidate_path.exists():
+            raise FileExistsError(
+                f"Recovery candidate already exists: {candidate_path}"
+            )
+
+        backup_value = point.get("backup")
+        if not isinstance(backup_value, str):
+            return {
+                "status": "failed",
+                "complete": False,
+                "candidate": str(candidate_path),
+                "verification": None,
+                "replay": None,
+                "limitations": ["Selected recovery point has no backup path."],
+            }
+        selected_backup = Path(backup_value).expanduser().resolve(strict=False)
+        if not selected_backup.exists() or not selected_backup.is_file():
+            return {
+                "status": "failed",
+                "complete": False,
+                "candidate": str(candidate_path),
+                "verification": None,
+                "replay": None,
+                "limitations": ["Selected recovery point backup does not exist."],
+            }
+        expected_hash = point.get("backup_sha256", point.get("sha256"))
+        if not isinstance(expected_hash, str) \
+                or file_sha256(selected_backup) != expected_hash:
+            return {
+                "status": "failed",
+                "complete": False,
+                "candidate": str(candidate_path),
+                "verification": None,
+                "replay": None,
+                "limitations": ["Selected recovery point backup failed its hash check."],
+            }
+
+        candidate_path.parent.mkdir(parents=True, exist_ok=True)
+        import shutil
+        temporary = candidate_path.with_name(
+            candidate_path.name + ".storq-restore.tmp"
+        )
+        temporary.unlink(missing_ok=True)
+        try:
+            shutil.copy2(selected_backup, temporary)
+            _remove_sqlite_sidecars(temporary)
+            with closing(sqlite3.connect(
+                f"file:{temporary}?mode=ro",
+                uri=True,
+            )) as connection:
+                pragma = (
+                    "PRAGMA integrity_check"
+                    if full_integrity else "PRAGMA quick_check"
+                )
+                rows = connection.execute(pragma).fetchall()
+                if len(rows) != 1 or str(rows[0][0]).lower() != "ok":
+                    raise RuntimeError(
+                        "Restored recovery-point candidate failed SQLite verification"
+                    )
+            temporary.replace(candidate_path)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            candidate_path.unlink(missing_ok=True)
+            raise
+        restored = {
+            "status": "restored",
+            "source": str(self.path.resolve()),
+            "candidate": str(candidate_path),
+            "selected_generation": point.get("generation"),
+            "candidate_sha256": file_sha256(candidate_path),
+            "verification": (
+                "integrity_check" if full_integrity else "quick_check"
+            ),
+            "verified": True,
+            "source_modified": False,
+        }
+
+        replay = None
+        if self._journal is not None:
+            try:
+                replay = self.replay_committed_transactions(
+                    candidate_path,
+                    after=point,
+                )
+                replay_complete = replay.get("complete") is True
+            except Exception as error:
+                replay = {
+                    "status": "incomplete",
+                    "complete": False,
+                    "candidate": str(candidate_path),
+                    "error": str(error),
+                }
+                replay_complete = False
+        else:
+            replay_complete = True
+
+        verification = self.verify_recovered_candidate(
+            candidate_path,
+            full_integrity=full_integrity,
+            check_foreign_keys=check_foreign_keys,
+        )
+        complete = replay_complete and verification["status"] == "passed"
+        result = {
+            "status": "passed" if complete else "failed",
+            "complete": complete,
+            "candidate": str(candidate_path),
+            "selected_point": point,
+            "restore": restored,
+            "replay": replay,
+            "verification": verification,
+            "limitations": (
+                []
+                if complete
+                else [
+                    "Candidate replay or verification did not complete."
+                ]
+            ),
+        }
+        result_path = candidate_path.with_suffix(
+            candidate_path.suffix + ".storq-recovery.json"
+        )
+        result_path.write_text(
+            json.dumps(result, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        return result
+
     def restore_backup_to(self, candidate: str | Path,
                           backup_directory: str | Path | None = None,
                           full_integrity: bool = True) -> dict[str, Any]:
@@ -2697,6 +2950,7 @@ class ManagedSQLiteDatabase:
         temporary.unlink(missing_ok=True)
         try:
             shutil.copy2(selected_backup, temporary)
+            _remove_sqlite_sidecars(temporary)
             with closing(sqlite3.connect(f"file:{temporary}?mode=ro", uri=True)) as connection:
                 pragma = "PRAGMA integrity_check" if full_integrity \
                     else "PRAGMA quick_check"
@@ -2792,8 +3046,19 @@ class ManagedSQLiteDatabase:
 
         candidate_hash = file_sha256(candidate_path)
         source_hash = file_sha256(self.path)
+        candidate_sidecars = _sidecar_state(candidate_path)
         status = "passed"
         limitations: list[str] = []
+        if (
+            candidate_sidecars["wal_present"]
+            or candidate_sidecars["shm_present"]
+            or candidate_sidecars["rollback_journal_present"]
+        ):
+            status = "failed"
+            limitations.append(
+                "Candidate sidecars are present; raw sidecars must not be "
+                "copied or applied outside SQLite snapshot restore."
+            )
         if integrity_status != "passed":
             status = "failed"
             limitations.append("SQLite integrity validation did not pass.")
@@ -2814,6 +3079,7 @@ class ManagedSQLiteDatabase:
             "foreign_key_rows": foreign_key_rows,
             "source_hash": source_hash,
             "candidate_hash": candidate_hash,
+            "candidate_sidecar_state": candidate_sidecars,
             "limitations": limitations,
         }
         action_path = candidate_path.with_suffix(
@@ -2832,6 +3098,8 @@ class ManagedSQLiteDatabase:
         full_integrity: bool = True,
         check_foreign_keys: bool = True,
         rollback_directory: str | Path | None = None,
+        preserve_damage: bool = True,
+        recovery_result: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if self.is_open:
             raise RuntimeError(
@@ -2844,6 +3112,25 @@ class ManagedSQLiteDatabase:
             raise ValueError("Candidate must differ from the source database")
         if not candidate_path.exists():
             raise FileNotFoundError(f"Recovered candidate does not exist: {candidate_path}")
+        if not isinstance(preserve_damage, bool):
+            raise TypeError("preserve_damage must be a bool")
+        if recovery_result is not None:
+            if not isinstance(recovery_result, dict):
+                raise TypeError("recovery_result must be a recovery result dictionary")
+            if recovery_result.get("complete") is not True \
+                    or recovery_result.get("status") != "passed":
+                return {
+                    "status": "blocked",
+                    "promoted": False,
+                    "candidate": str(candidate_path),
+                    "source": str(source_path),
+                    "verification": None,
+                    "rollback": None,
+                    "limitations": [
+                        "Promotion blocked until candidate restore, replay, "
+                        "and verification are complete."
+                    ],
+                }
 
         verification = self.verify_recovered_candidate(
             candidate_path,
@@ -2870,6 +3157,8 @@ class ManagedSQLiteDatabase:
             else source_path.with_name(source_path.name + ".storq-rollbacks")
         )
         rollback_root.mkdir(parents=True, exist_ok=True)
+        source_sidecar_state_before = _sidecar_state(source_path)
+        candidate_sidecar_state_before = _sidecar_state(candidate_path)
         rollback = rollback_root / (
             source_path.name + "."
             + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -2883,10 +3172,23 @@ class ManagedSQLiteDatabase:
         import shutil
 
         shutil.copy2(source_path, rollback)
-        for sidecar_suffix in ("-wal", "-shm"):
+        rollback_sidecars: dict[str, str] = {}
+        for sidecar_suffix in ("-wal", "-shm", "-journal"):
             sidecar = Path(str(source_path) + sidecar_suffix)
-            if sidecar.exists():
-                sidecar.unlink()
+            if not sidecar.exists():
+                continue
+            rollback_sidecar = rollback_root / (
+                source_path.name
+                + sidecar_suffix
+                + "."
+                + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                + ".rollback"
+            )
+            shutil.copy2(sidecar, rollback_sidecar)
+            rollback_sidecars[sidecar_suffix] = str(
+                rollback_sidecar.resolve()
+            )
+        _remove_sqlite_sidecars(source_path)
 
         promoted = False
         try:
@@ -2900,13 +3202,32 @@ class ManagedSQLiteDatabase:
         except BaseException:
             if rollback.exists():
                 shutil.copy2(rollback, source_path)
+            for sidecar_suffix, rollback_sidecar in rollback_sidecars.items():
+                shutil.copy2(
+                    rollback_sidecar,
+                    Path(str(source_path) + sidecar_suffix),
+                )
             raise
 
         if promoted:
             candidate_path.unlink(missing_ok=True)
-            for suffix in ("-wal", "-shm"):
-                candidate_sidecar = Path(str(candidate_path) + suffix)
-                candidate_sidecar.unlink(missing_ok=True)
+            _remove_sqlite_sidecars(candidate_path)
+
+        damaged_archive = None
+        if preserve_damage:
+            damaged_source_archive = rollback_root / (
+                rollback.name + ".damaged-source.sqlite"
+            )
+            shutil.copy2(
+                rollback,
+                damaged_source_archive,
+            )
+            damaged_archive = str(damaged_source_archive.resolve())
+            for sidecar_suffix, rollback_sidecar in rollback_sidecars.items():
+                shutil.copy2(
+                    rollback_sidecar,
+                    Path(str(damaged_source_archive) + sidecar_suffix),
+                )
 
         manifest = {
             "status": "promoted",
@@ -2914,10 +3235,15 @@ class ManagedSQLiteDatabase:
             "candidate": str(candidate_path),
             "source": str(source_path),
             "rollback": str(rollback.resolve()),
+            "rollback_sidecars": copy.deepcopy(rollback_sidecars),
+            "source_sidecar_state_before": source_sidecar_state_before,
+            "candidate_sidecar_state_before": candidate_sidecar_state_before,
             "source_hash_before": verification["source_hash"],
             "candidate_hash": verification["candidate_hash"],
             "verification": verification,
             "promoted_at": datetime.now(timezone.utc).isoformat(),
+            "preserve_damage": preserve_damage,
+            "damaged_source_archive": damaged_archive,
             "limitations": [],
         }
         manifest_path = rollback_root / (
