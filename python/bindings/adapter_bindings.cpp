@@ -34,33 +34,61 @@ std::vector<py::object> positional_parameters(const py::args& args) {
     return parameters;
 }
 
-void bind_parameter(sqlite3_stmt* statement, int index, const py::object& value) {
+void raise_sqlite_error(storq::SQLiteConnection& connection, int result) {
+    sqlite3* handle = connection.handle();
+    int code = handle ? sqlite3_extended_errcode(handle) : result;
+    if (code == SQLITE_OK) code = result;
+    std::string message = handle ? sqlite3_errmsg(handle) : sqlite3_errstr(result);
+    if (message == "not an error") message = sqlite3_errstr(result);
+    connection.observe_sqlite_error(code, message);
+    throw py::value_error(message);
+}
+
+void ensure_write_allowed(storq::SQLiteConnection& connection,
+                          sqlite3_stmt* statement) {
+    if (sqlite3_stmt_readonly(statement)) return;
+    auto result = connection.ensure_writes_allowed();
+    if (!result) throw storq::StorqException(result.error());
+}
+
+void bind_result(storq::SQLiteConnection& connection, int result) {
+    if (result != SQLITE_OK) raise_sqlite_error(connection, result);
+}
+
+void bind_parameter(storq::SQLiteConnection& connection, sqlite3_stmt* statement,
+                    int index, const py::object& value) {
     if (value.is_none()) {
-        sqlite3_bind_null(statement, index);
+        bind_result(connection, sqlite3_bind_null(statement, index));
     } else if (py::isinstance<py::bool_>(value)) {
-        sqlite3_bind_int(statement, index, py::cast<bool>(value) ? 1 : 0);
+        bind_result(connection, sqlite3_bind_int(
+            statement, index, py::cast<bool>(value) ? 1 : 0));
     } else if (py::isinstance<py::int_>(value)) {
         const long long integer = py::cast<long long>(value);
-        sqlite3_bind_int64(statement, index, static_cast<sqlite3_int64>(integer));
+        bind_result(connection, sqlite3_bind_int64(
+            statement, index, static_cast<sqlite3_int64>(integer)));
     } else if (py::isinstance<py::float_>(value)) {
-        sqlite3_bind_double(statement, index, py::cast<double>(value));
+        bind_result(connection, sqlite3_bind_double(
+            statement, index, py::cast<double>(value)));
     } else if (py::isinstance<py::str>(value)) {
         const std::string text = py::cast<std::string>(value);
-        sqlite3_bind_text(statement, index, text.c_str(),
-                          static_cast<int>(text.size()), SQLITE_TRANSIENT);
+        bind_result(connection, sqlite3_bind_text(
+            statement, index, text.c_str(),
+            static_cast<int>(text.size()), SQLITE_TRANSIENT));
     } else if (py::isinstance<py::bytes>(value) || py::isinstance<py::bytearray>(value)) {
         py::bytes bytes = py::isinstance<py::bytes>(value)
             ? py::reinterpret_borrow<py::bytes>(value)
             : py::bytes(py::reinterpret_borrow<py::bytearray>(value));
         char* data = PYBIND11_BYTES_AS_STRING(bytes.ptr());
         const Py_ssize_t size = PYBIND11_BYTES_SIZE(bytes.ptr());
-        sqlite3_bind_blob(statement, index, data, static_cast<int>(size), SQLITE_TRANSIENT);
+        bind_result(connection, sqlite3_bind_blob(
+            statement, index, data, static_cast<int>(size), SQLITE_TRANSIENT));
     } else {
         throw py::type_error("SQLite parameters must be None, bool, int, float, str, or bytes");
     }
 }
 
-void bind_parameters(sqlite3_stmt* statement, const std::string& sql,
+void bind_parameters(storq::SQLiteConnection& connection,
+                     sqlite3_stmt* statement, const std::string& sql,
                      const py::args& args) {
     if (args.size() == 1 && py::isinstance<py::dict>(args[0])) {
         py::dict parameters = py::reinterpret_borrow<py::dict>(args[0]);
@@ -75,14 +103,16 @@ void bind_parameters(sqlite3_stmt* statement, const std::string& sql,
             if (index == 0) {
                 throw py::key_error("Unknown named SQLite parameter: " + name);
             }
-            bind_parameter(statement, index, py::reinterpret_borrow<py::object>(item.second));
+            bind_parameter(connection, statement, index,
+                           py::reinterpret_borrow<py::object>(item.second));
         }
         return;
     }
 
     const auto parameters = positional_parameters(args);
     for (std::size_t index = 0; index < parameters.size(); ++index) {
-        bind_parameter(statement, static_cast<int>(index + 1), parameters[index]);
+        bind_parameter(connection, statement, static_cast<int>(index + 1),
+                       parameters[index]);
     }
 }
 
@@ -95,17 +125,20 @@ void execute_statement(storq::SQLiteConnection& connection, const std::string& s
     }
     sqlite3* handle = connection.handle();
     sqlite3_stmt* statement = nullptr;
-    if (sqlite3_prepare_v2(handle, sql.c_str(), -1, &statement, nullptr) != SQLITE_OK) {
+    const int prepare_result =
+        sqlite3_prepare_v2(handle, sql.c_str(), -1, &statement, nullptr);
+    if (prepare_result != SQLITE_OK) {
         std::string message = sqlite3_errmsg(handle);
+        connection.observe_sqlite_error(sqlite3_extended_errcode(handle), message);
         if (statement) sqlite3_finalize(statement);
         throw py::value_error(message);
     }
     try {
-        bind_parameters(statement, sql, args);
+        ensure_write_allowed(connection, statement);
+        bind_parameters(connection, statement, sql, args);
         const int result = sqlite3_step(statement);
         if (result != SQLITE_DONE) {
-            std::string message = sqlite3_errmsg(handle);
-            throw py::value_error(message);
+            raise_sqlite_error(connection, result);
         }
         sqlite3_finalize(statement);
     } catch (...) {
@@ -123,16 +156,21 @@ py::list fetch_statement(storq::SQLiteConnection& connection, const std::string&
     }
     sqlite3* handle = connection.handle();
     sqlite3_stmt* statement = nullptr;
-    if (sqlite3_prepare_v2(handle, sql.c_str(), -1, &statement, nullptr) != SQLITE_OK) {
+    const int prepare_result =
+        sqlite3_prepare_v2(handle, sql.c_str(), -1, &statement, nullptr);
+    if (prepare_result != SQLITE_OK) {
         std::string message = sqlite3_errmsg(handle);
+        connection.observe_sqlite_error(sqlite3_extended_errcode(handle), message);
         if (statement) sqlite3_finalize(statement);
         throw py::value_error(message);
     }
     py::list rows;
     try {
-        bind_parameters(statement, sql, args);
+        ensure_write_allowed(connection, statement);
+        bind_parameters(connection, statement, sql, args);
         const int column_count = sqlite3_column_count(statement);
-        while (sqlite3_step(statement) == SQLITE_ROW) {
+        int result = SQLITE_OK;
+        while ((result = sqlite3_step(statement)) == SQLITE_ROW) {
             py::list row;
             for (int column = 0; column < column_count; ++column) {
                 const int type = sqlite3_column_type(statement, column);
@@ -155,6 +193,7 @@ py::list fetch_statement(storq::SQLiteConnection& connection, const std::string&
             }
             rows.append(row);
         }
+        if (result != SQLITE_DONE) raise_sqlite_error(connection, result);
         sqlite3_finalize(statement);
         return rows;
     } catch (...) {
@@ -276,7 +315,19 @@ void bind_adapters(module_& module) {
                 return false;
             }
             auto result = transaction.commit();
-            if (!result) throw StorqException(result.error());
+            if (!result) {
+                auto commit_error = result.error();
+                if (transaction.is_active()) {
+                    auto rollback = transaction.rollback();
+                    if (!rollback) {
+                        auto rollback_error = rollback.error();
+                        rollback_error.metadata.emplace(
+                            "commit_error", commit_error.message);
+                        throw StorqException(std::move(rollback_error));
+                    }
+                }
+                throw StorqException(std::move(commit_error));
+            }
             return false;
         });
 
@@ -290,6 +341,9 @@ void bind_adapters(module_& module) {
             if (!result) throw StorqException(result.error());
         })
         .def_property_readonly("is_open", &SQLiteConnection::is_open)
+        .def_property_readonly("is_healthy", &SQLiteConnection::is_healthy)
+        .def_property_readonly("health_error", &SQLiteConnection::health_error)
+        .def("_mark_unhealthy", &SQLiteConnection::mark_unhealthy)
         .def("metadata", [](SQLiteConnection& connection) {
             auto result = connection.metadata();
             if (!result) throw StorqException(result.error());

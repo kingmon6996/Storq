@@ -43,6 +43,14 @@ future phases.
   managed writes on that connection until it is closed and the database is
   re-inspected. It does not claim that rollback succeeded unless SQLite
   confirms it.
+- The managed connection exposes `is_healthy` and `health_error`. An unhealthy
+  connection rejects new write statements and transactions; reads remain
+  available for diagnostics where SQLite permits them. `quick_check()` and
+  `integrity_check()` preserve their findings and mark the connection unhealthy
+  when the result is not exactly `["ok"]`.
+- A failed transaction-context commit attempts rollback when SQLite still
+  reports an active transaction. Commit and rollback errors are surfaced;
+  uncertain outcomes mark the connection unhealthy.
 - SQLite constraints and transaction semantics remain authoritative for
   database consistency. Optional application invariants may be evaluated at
   commit, but cannot replace constraints or verify arbitrary application

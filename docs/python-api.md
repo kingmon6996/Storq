@@ -145,6 +145,11 @@ implicitly. Positional parameters and named `:name`, `@name`, or `$name`
 parameters are bound safely. The `read_only=True` option rejects mutations.
 `quick_check()` and `integrity_check()` provide explicit SQLite health checks;
 they are not run automatically after every commit.
+Managed connections expose `is_healthy` and `health_error`. A failed health
+check or SQLite error that makes an outcome uncertain marks that connection
+unhealthy and blocks later writes on it; reads remain available where SQLite
+allows them. A transaction-context commit failure attempts rollback if the
+transaction is still active, and both commit and rollback failures are surfaced.
 
 Phase 3 adds verified backup generations:
 

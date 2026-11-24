@@ -20,10 +20,17 @@ public:
     Result<void> execute(const std::string& sql) override;
     Result<std::shared_ptr<IDatabaseTransaction>> transaction() override;
     sqlite3* handle() noexcept { return handle_; }
+    bool is_healthy() const noexcept;
+    std::string health_error() const;
+    void mark_unhealthy(std::string message);
+    Result<void> ensure_writes_allowed() const;
+    void observe_sqlite_error(int code, const std::string& message);
 private:
     SQLiteAdapter& adapter_;
     DatabaseConnectionConfig config_;
     sqlite3* handle_{nullptr};
+    bool healthy_{true};
+    std::string health_error_;
     mutable std::mutex mutex_;
 };
 

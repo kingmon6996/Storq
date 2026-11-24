@@ -2,6 +2,8 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+import pytest
+
 import storq
 from storq.evidence import EvidenceWorkspace, create_evidence_workspace, file_sha256
 
@@ -91,6 +93,67 @@ def test_managed_sqlite_read_only_rejects_writes(tmp_path):
             pass
         else:
             raise AssertionError("read-only managed connection accepted a write")
+
+
+def test_managed_sqlite_does_not_create_missing_database(tmp_path):
+    database = tmp_path / "missing.sqlite"
+
+    with pytest.raises(FileNotFoundError):
+        storq.open_database(database)
+    with pytest.raises(FileNotFoundError):
+        storq.open_database(database, read_only=True)
+
+    assert not database.exists()
+
+
+def test_managed_sqlite_unhealthy_connection_blocks_writes(tmp_path):
+    database = tmp_path / "unhealthy.sqlite"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+        connection.commit()
+
+    contents = bytearray(database.read_bytes())
+    contents[0] ^= 0xFF
+    database.write_bytes(contents)
+
+    with storq.open_database(database) as managed:
+        assert managed.is_healthy
+
+        with pytest.raises(ValueError):
+            managed.quick_check()
+
+        assert not managed.is_healthy
+        assert "quick_check" in managed.health_error
+
+        with pytest.raises(storq._native.StorqNativeError, match="unhealthy"):
+            managed.execute("INSERT INTO items DEFAULT VALUES")
+
+
+def test_managed_sqlite_failed_commit_rolls_back_without_poisoning_connection(
+    tmp_path,
+):
+    database = tmp_path / "deferred-foreign-key.sqlite"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("CREATE TABLE parent (id INTEGER PRIMARY KEY)")
+        connection.execute(
+            "CREATE TABLE child (parent_id INTEGER REFERENCES parent(id) "
+            "DEFERRABLE INITIALLY DEFERRED)"
+        )
+        connection.commit()
+
+    with storq.open_database(database) as managed:
+        managed.execute("PRAGMA foreign_keys = ON")
+
+        with pytest.raises(storq._native.StorqNativeError):
+            with managed.transaction() as transaction:
+                transaction.execute(
+                    "INSERT INTO child(parent_id) VALUES (?)",
+                    999,
+                )
+
+        assert managed.is_healthy
+        assert managed.fetchone("SELECT COUNT(*) FROM child") == [0]
 
 
 def test_read_only_database_diagnosis(tmp_path):

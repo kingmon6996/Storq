@@ -37,11 +37,13 @@ class ManagedSQLiteDatabase:
             raise ValueError("timeout_ms must be a positive integer")
 
         path = Path(path)
-        if not read_only and not path.exists():
+        if not path.exists():
             raise FileNotFoundError(
-                "Managed SQLite databases must already exist; "
-                "database creation is not implicit"
+                "Managed SQLite databases must already exist; database "
+                "creation is not implicit"
             )
+        if not path.is_file():
+            raise ValueError("Managed SQLite database path must be a file")
 
         self.path = path
         self.read_only = read_only
@@ -65,21 +67,24 @@ class ManagedSQLiteDatabase:
         return self
 
     def __exit__(self, exception_type, exception, traceback) -> bool:
-        try:
-            self.connection.close()
-        finally:
-            self.adapter.shutdown()
+        self.close()
         return False
 
     def close(self) -> None:
-        try:
-            self.connection.close()
-        finally:
-            self.adapter.shutdown()
+        self.connection.close()
+        self.adapter.shutdown()
 
     @property
     def is_open(self) -> bool:
         return self.connection.is_open
+
+    @property
+    def is_healthy(self) -> bool:
+        return self.connection.is_healthy
+
+    @property
+    def health_error(self) -> str:
+        return self.connection.health_error
 
     def execute(self, sql: str, *parameters: Any) -> None:
         self.connection.execute(sql, *parameters)
@@ -101,12 +106,28 @@ class ManagedSQLiteDatabase:
         self.connection.synchronize()
 
     def quick_check(self) -> list[str]:
-        rows = self.fetchall("PRAGMA quick_check")
-        return [str(row[0]) for row in rows]
+        return self._run_health_check("quick_check")
 
     def integrity_check(self) -> list[str]:
-        rows = self.fetchall("PRAGMA integrity_check")
-        return [str(row[0]) for row in rows]
+        return self._run_health_check("integrity_check")
+
+    def _run_health_check(self, check: str) -> list[str]:
+        try:
+            rows = [
+                str(row[0])
+                for row in self.fetchall(f"PRAGMA {check}")
+            ]
+        except Exception as error:
+            self.connection._mark_unhealthy(
+                f"SQLite {check} failed: {error}"
+            )
+            raise
+
+        if rows != ["ok"]:
+            self.connection._mark_unhealthy(
+                f"SQLite {check} reported: {'; '.join(rows)}"
+            )
+        return rows
 
     def create_backup(self, backup_directory: str | Path | None = None,
                       *, retain: int = 7,

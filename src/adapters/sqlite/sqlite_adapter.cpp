@@ -87,14 +87,14 @@ Result<void> SQLiteConnection::open() {
     std::lock_guard lock(mutex_);
     if (handle_) return {};
     unsigned flags = config_.read_only ? SQLITE_OPEN_READONLY
-                                       : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
+                                       : SQLITE_OPEN_READWRITE;
     int timeout_ms = config_.timeout.count() < 1 ? 1
                         : static_cast<int>(std::min<std::chrono::milliseconds::rep>(config_.timeout.count(), 300000));
     sqlite3* opened = nullptr;
     int result = sqlite3_open_v2(config_.database_path.string().c_str(), &opened, flags, nullptr);
     if (result != SQLITE_OK) {
         std::string message = opened ? sqlite3_errmsg(opened) : sqlite3_errstr(result);
-        if (opened) sqlite3_close(opened);
+        if (opened) sqlite3_close_v2(opened);
         return sqlite_error(ErrorCode::IoError, "Unable to open SQLite database: " + message);
     }
     sqlite3_busy_timeout(opened, timeout_ms);
@@ -105,7 +105,12 @@ Result<void> SQLiteConnection::open() {
 Result<void> SQLiteConnection::close() {
     std::lock_guard lock(mutex_);
     if (!handle_) return {};
-    sqlite3_close(handle_);
+    const int result = sqlite3_close(handle_);
+    if (result != SQLITE_OK) {
+        return sqlite_error(ErrorCode::IoError,
+                            "Unable to close SQLite database: " +
+                                std::string(sqlite3_errmsg(handle_)));
+    }
     handle_ = nullptr;
     return {};
 }
@@ -113,6 +118,45 @@ Result<void> SQLiteConnection::close() {
 bool SQLiteConnection::is_open() const noexcept {
     std::lock_guard lock(mutex_);
     return handle_ != nullptr;
+}
+
+bool SQLiteConnection::is_healthy() const noexcept {
+    std::lock_guard lock(mutex_);
+    return healthy_;
+}
+
+std::string SQLiteConnection::health_error() const {
+    std::lock_guard lock(mutex_);
+    return health_error_;
+}
+
+void SQLiteConnection::mark_unhealthy(std::string message) {
+    std::lock_guard lock(mutex_);
+    healthy_ = false;
+    if (health_error_.empty()) {
+        health_error_ = std::move(message);
+    } else if (health_error_.find(message) == std::string::npos) {
+        health_error_ += "; " + message;
+    }
+}
+
+Result<void> SQLiteConnection::ensure_writes_allowed() const {
+    std::lock_guard lock(mutex_);
+    if (healthy_) return {};
+    auto error = sqlite_error(
+        ErrorCode::InvalidState,
+        "Managed writes are blocked because this SQLite connection is unhealthy.");
+    error.metadata.emplace("health_error", health_error_);
+    return error;
+}
+
+void SQLiteConnection::observe_sqlite_error(int code, const std::string& message) {
+    const int primary_code = code & 0xff;
+    if (primary_code == SQLITE_IOERR || primary_code == SQLITE_CORRUPT ||
+        primary_code == SQLITE_NOTADB || primary_code == SQLITE_FULL ||
+        primary_code == SQLITE_PROTOCOL) {
+        mark_unhealthy("SQLite error " + std::to_string(code) + ": " + message);
+    }
 }
 
 Result<DatabaseMetadata> SQLiteConnection::metadata() {
@@ -134,6 +178,7 @@ Result<void> SQLiteConnection::execute(const std::string& sql) {
     if (result != SQLITE_OK) {
         std::string message = error ? error : sqlite3_errmsg(handle_);
         sqlite3_free(error);
+        observe_sqlite_error(sqlite3_extended_errcode(handle_), message);
         return sqlite_error(ErrorCode::IoError, message);
     }
     return {};
@@ -142,6 +187,8 @@ Result<void> SQLiteConnection::execute(const std::string& sql) {
 Result<std::shared_ptr<IDatabaseTransaction>> SQLiteConnection::transaction() {
     if (!is_open()) return sqlite_error(ErrorCode::InvalidState, "SQLite connection is closed.");
     if (config_.read_only) return sqlite_error(ErrorCode::InvalidState, "Transactions are unavailable on a read-only connection.");
+    auto writable = ensure_writes_allowed();
+    if (!writable) return writable.error();
     return std::static_pointer_cast<IDatabaseTransaction>(std::make_shared<SQLiteTransaction>(*this));
 }
 
@@ -150,6 +197,8 @@ SQLiteTransaction::SQLiteTransaction(SQLiteConnection& connection) : connection_
 Result<void> SQLiteTransaction::begin() {
     std::lock_guard lock(mutex_);
     if (active_) return sqlite_error(ErrorCode::InvalidState, "SQLite transaction is already active.");
+    auto writable = connection_.ensure_writes_allowed();
+    if (!writable) return writable.error();
     auto result = connection_.execute("BEGIN");
     if (!result) return result;
     active_ = true;
@@ -160,7 +209,15 @@ Result<void> SQLiteTransaction::commit() {
     std::lock_guard lock(mutex_);
     if (!active_) return sqlite_error(ErrorCode::InvalidState, "No active SQLite transaction to commit.");
     auto result = connection_.execute("COMMIT");
-    if (!result) return result;
+    if (!result) {
+        sqlite3* handle = connection_.handle();
+        if (handle && sqlite3_get_autocommit(handle) != 0) {
+            active_ = false;
+            connection_.mark_unhealthy(
+                "SQLite commit outcome is uncertain: " + result.error().message);
+        }
+        return result;
+    }
     active_ = false;
     return {};
 }
@@ -169,7 +226,14 @@ Result<void> SQLiteTransaction::rollback() {
     std::lock_guard lock(mutex_);
     if (!active_) return sqlite_error(ErrorCode::InvalidState, "No active SQLite transaction to roll back.");
     auto result = connection_.execute("ROLLBACK");
-    if (!result) return result;
+    if (!result) {
+        sqlite3* handle = connection_.handle();
+        if (handle && sqlite3_get_autocommit(handle) != 0) active_ = false;
+        connection_.mark_unhealthy(
+            "SQLite rollback failed; transaction outcome is uncertain: " +
+            result.error().message);
+        return result;
+    }
     active_ = false;
     return {};
 }
