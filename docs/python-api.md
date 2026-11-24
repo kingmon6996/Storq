@@ -488,6 +488,40 @@ acknowledged replay-safe transactions, and verifies the resulting candidate.
 a rollback and, when `preserve_damage=True`, also archives the pre-promotion
 source and sidecars.
 
+## Phase 8: automatic recovery policy
+
+Automatic recovery is opt-in. The default is `observe`, and promotion is never
+performed without `promote_verified`:
+
+```python
+policy = storq.RecoveryPolicy(
+    mode="prepare_candidate",
+    preserve_damage=True,
+    full_integrity=True,
+    check_foreign_keys=True,
+)
+
+with storq.open_database("source.sqlite", recovery=policy) as database:
+    result = database.execute_recovery_policy(
+        backup_directory="./example-backups",
+    )
+    print(result["status"], result["candidate"], result["promoted"])
+```
+
+Supported modes:
+
+- `observe`: detect and report only; never restore or promote.
+- `prepare_candidate`: restore and verify a candidate, but do not promote.
+- `promote_verified`: require a verified candidate and complete replay, close
+  the managed connection, and explicitly execute promotion.
+- `fail_closed`: mark the connection unhealthy and reject managed writes.
+
+`promote_verified` cannot silently replace an active connection. Calling
+`execute_recovery_policy()` with an open connection returns `blocked`. Close
+the managed connection, reopen if necessary, and call the policy only after
+operator verification. Automatic promotion also preserves the rollback and
+optional damaged-source archive according to policy.
+
 ### Storq format and record operations
 
 `storq.format` is a small Python wrapper around the native Storq-format

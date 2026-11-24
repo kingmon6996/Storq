@@ -209,6 +209,11 @@ future phases.
   requires the managed connection to be closed, creates a source rollback,
   optionally archives the damaged source and sidecars, and never promotes
   automatically.
+- Phase 8 adds `RecoveryPolicy` with default `observe`. `prepare_candidate`
+  creates and verifies but does not promote; `promote_verified` promotes only
+  a verified candidate with complete replay and an explicitly closed managed
+  connection; `fail_closed` blocks managed writes. The default and observation
+  policies never replace the source.
 
 ## Phase 1 decision summary
 

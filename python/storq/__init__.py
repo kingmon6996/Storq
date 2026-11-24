@@ -57,7 +57,8 @@ from .managed import (
     JournalUnsupportedSQLError, ManagedHealthPolicy, ManagedInvariantError,
     ManagedOperationRecord, ManagedSQLiteDatabase, ManagedTransactionRecord,
     PostCommitHealthCheckError, RecoveryPointCreationError,
-    RecoveryPointPolicy, RecoveryPointRetentionError, RecoveryResult,
+    RecoveryPointPolicy, RecoveryPointRetentionError, RecoveryPolicy,
+    RecoveryResult,
     TransactionJournalError, open_database,
 )
 from .evidence import EvidenceWorkspace, create_evidence_workspace, file_sha256
@@ -107,7 +108,7 @@ __all__ = [
     "JournalIncompleteError", "JournalInUseError", "JournalDecisionError",
     "JournalReplayError", "JournalUnsupportedSQLError",
     "JournalTransactionAbortedError", "IdempotencyKeyConflictError",
-    "RecoveryPointPolicy", "RecoveryPointCreationError",
+    "RecoveryPointPolicy", "RecoveryPolicy", "RecoveryPointCreationError",
     "RecoveryPointRetentionError",
     "SnapshotRequest", "SnapshotMetadata", "SQLiteSnapshot",
     "open_database",

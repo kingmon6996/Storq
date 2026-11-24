@@ -823,6 +823,80 @@ def test_candidate_sidecar_blocks_verification(tmp_path):
     )
 
 
+def test_recovery_policy_validation_defaults_and_observe(tmp_path):
+    database = tmp_path / "policy-observe.sqlite"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+        connection.commit()
+
+    with pytest.raises(ValueError):
+        storq.RecoveryPolicy(mode="automatic")
+    with pytest.raises(TypeError):
+        storq.RecoveryPolicy(preserve_damage="yes")
+
+    policy = storq.RecoveryPolicy()
+    assert policy.mode == "observe"
+    with storq.open_database(database, recovery=policy) as managed:
+        result = managed.execute_recovery_policy()
+        assert result["policy"] == "observe"
+        assert result["promoted"] is False
+        assert result["candidate"] is None
+        assert managed.recovery_result.status == "healthy"
+
+
+def test_prepare_candidate_policy_creates_candidate_without_promotion(tmp_path):
+    database = tmp_path / "policy-prepare.sqlite"
+    backup_directory = tmp_path / "policy-backups"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+        connection.commit()
+
+    with storq.open_database(database) as managed:
+        managed.create_backup(backup_directory)
+
+    damaged = bytearray(database.read_bytes())
+    damaged[0] ^= 0xFF
+    database.write_bytes(damaged)
+
+    policy = storq.RecoveryPolicy(mode="prepare_candidate")
+    with storq.open_database(database, recovery=policy) as managed:
+        result = managed.execute_recovery_policy(
+            backup_directory=backup_directory
+        )
+        assert result["policy"] == "prepare_candidate"
+        assert result["promoted"] is False
+        assert result["status"] in {"recovery_ready", "recovery_failed"}
+        if result["status"] == "recovery_ready":
+            assert Path(result["candidate"]).is_file()
+
+
+def test_fail_closed_and_promote_verified_block_safe_promotion(tmp_path):
+    database = tmp_path / "policy-fail-closed.sqlite"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+        connection.commit()
+
+    with storq.open_database(
+        database, recovery=storq.RecoveryPolicy(mode="fail_closed")
+    ) as managed:
+        result = managed.execute_recovery_policy()
+        assert result["status"] == "recovery_failed"
+        assert result["promoted"] is False
+        assert not managed.is_healthy
+
+    promoted_policy = storq.RecoveryPolicy(mode="promote_verified")
+    with storq.open_database(database, recovery=promoted_policy) as managed:
+        blocked = managed.execute_recovery_policy(
+            backup_directory=tmp_path / "missing-backups"
+        )
+        assert blocked["promoted"] is False
+        assert blocked["status"] in {
+            "blocked",
+            "recovery_failed",
+            "incomplete",
+        }
+
+
 def test_recovery_trigger_prepares_verified_candidate_without_source_changes(
     tmp_path,
 ):

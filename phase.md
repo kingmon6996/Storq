@@ -408,6 +408,12 @@ Exit criteria:
 
 ## Phase 8: Automatic policy execution
 
+Status: opt-in `RecoveryPolicy` modes are implemented for observation,
+candidate preparation, verified-promotion gating, and fail-closed behavior.
+Automatic promotion remains fail-safe: active managed connections block
+promotion, replay/verification evidence must pass, and no policy mode replaces
+the source by default.
+
 Add opt-in automatic recovery to `open_database()`.
 
 Policies:

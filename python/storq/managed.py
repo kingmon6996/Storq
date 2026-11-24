@@ -783,6 +783,33 @@ class RecoveryPointPolicy:
             )
 
 
+@dataclass(frozen=True)
+class RecoveryPolicy:
+    mode: str = "observe"
+    preserve_damage: bool = True
+    rollback_directory: str | Path | None = None
+    full_integrity: bool = True
+    check_foreign_keys: bool = True
+
+    def __post_init__(self):
+        if self.mode not in {
+            "observe",
+            "prepare_candidate",
+            "promote_verified",
+            "fail_closed",
+        }:
+            raise ValueError(
+                "mode must be observe, prepare_candidate, "
+                "promote_verified, or fail_closed"
+            )
+        if not isinstance(self.preserve_damage, bool):
+            raise TypeError("preserve_damage must be a bool")
+        if not isinstance(self.full_integrity, bool):
+            raise TypeError("full_integrity must be a bool")
+        if not isinstance(self.check_foreign_keys, bool):
+            raise TypeError("check_foreign_keys must be a bool")
+
+
 class RecoveryPointCreationError(RuntimeError):
     """Report that a database commit succeeded but its checkpoint did not."""
 
@@ -1133,7 +1160,8 @@ class ManagedSQLiteDatabase:
                  timeout_ms: int = 5000,
                  recovery_points: RecoveryPointPolicy | None = None,
                  health_policy: ManagedHealthPolicy | None = None,
-                 transaction_journal: str | Path | None = None):
+                 transaction_journal: str | Path | None = None,
+                 recovery: RecoveryPolicy | None = None):
         if getattr(_native, "SQLiteAdapter", None) is None:
             raise RuntimeError("The Storq native SQLite adapter is unavailable")
         if not isinstance(timeout_ms, int) or timeout_ms < 1:
@@ -1144,6 +1172,8 @@ class ManagedSQLiteDatabase:
         if health_policy is not None \
                 and not isinstance(health_policy, ManagedHealthPolicy):
             raise TypeError("health_policy must be a ManagedHealthPolicy")
+        if recovery is not None and not isinstance(recovery, RecoveryPolicy):
+            raise TypeError("recovery must be a RecoveryPolicy")
 
         path = Path(path)
         if not path.exists():
@@ -1158,6 +1188,7 @@ class ManagedSQLiteDatabase:
         self.read_only = read_only
         self.recovery_points = recovery_points or RecoveryPointPolicy()
         self.health_policy = health_policy or ManagedHealthPolicy()
+        self.recovery = recovery or RecoveryPolicy()
         self.journal_path: Path | None = None
         self._journal: _TransactionJournal | None = None
         self._journal_blocked_error: str | None = None
@@ -1184,6 +1215,7 @@ class ManagedSQLiteDatabase:
         self._active_transaction_id: str | None = None
         self._active_transaction_mutated = False
         self._running_health_callback = False
+        self._fail_closed = False
         self._data_version: int | None = None
         self._external_change_detected = False
         self._recovery_actions: list[dict[str, Any]] = []
@@ -1264,10 +1296,14 @@ class ManagedSQLiteDatabase:
 
     @property
     def is_healthy(self) -> bool:
+        if self._fail_closed:
+            return False
         return bool(getattr(self.connection, "is_healthy", True))
 
     @property
     def health_error(self) -> str:
+        if self._fail_closed:
+            return "Fail-closed recovery policy requires manual operator action"
         return str(getattr(self.connection, "health_error", ""))
 
     def _record_recovery_state(
@@ -1622,6 +1658,12 @@ class ManagedSQLiteDatabase:
         *,
         operation: str,
     ):
+        if self._fail_closed and self._is_mutating_statement(
+            sql, _sql_category(sql)
+        ):
+            raise RuntimeError(
+                "Managed writes are blocked by the fail_closed recovery policy"
+            )
         category = _sql_category(sql)
         self._check_external_database_change()
         mutating = self._is_mutating_statement(sql, category)
@@ -1781,6 +1823,10 @@ class ManagedSQLiteDatabase:
         transaction_id: str,
         idempotency_key: str | None,
     ) -> str:
+        if self._fail_closed:
+            raise RuntimeError(
+                "Managed writes are blocked by the fail_closed recovery policy"
+            )
         if self._active_transaction_id is not None:
             raise RuntimeError("A managed transaction is already active")
         self._check_external_database_change()
@@ -2531,6 +2577,170 @@ class ManagedSQLiteDatabase:
             "potential_data_loss_seconds": data_loss_seconds,
         }
 
+    def execute_recovery_policy(
+        self,
+        *,
+        candidate: str | Path | None = None,
+        backup_directory: str | Path | None = None,
+    ) -> dict[str, Any]:
+        policy = self.recovery
+        if policy.mode == "observe":
+            self._record_recovery_state(
+                self._recovery_result.status,
+                "Observe policy: detection and write blocking only; "
+                "no candidate or source modification.",
+                "observe_policy",
+            )
+            return {
+                "status": self._recovery_result.status,
+                "promoted": False,
+                "candidate": None,
+                "rollback": None,
+                "policy": policy.mode,
+                "recovery_result": self.recovery_result,
+            }
+
+        if policy.mode == "fail_closed":
+            self._fail_closed = True
+            mark_unhealthy = getattr(
+                self.connection,
+                "_mark_unhealthy",
+                None,
+            )
+            if callable(mark_unhealthy):
+                mark_unhealthy(
+                    "Fail-closed recovery policy requires manual operator action"
+                )
+            state = self._record_recovery_state(
+                "recovery_failed",
+                "Fail-closed policy blocks writes and source promotion.",
+                "fail_closed",
+            )
+            return {
+                "status": state.status,
+                "promoted": False,
+                "candidate": None,
+                "rollback": None,
+                "policy": policy.mode,
+                "recovery_result": state,
+            }
+
+        recovery = self.prepare_recovery_candidate(
+            candidate=candidate,
+            backup_directory=backup_directory,
+            full_integrity=policy.full_integrity,
+        )
+        if policy.mode == "prepare_candidate":
+            return {
+                "status": recovery.status,
+                "promoted": False,
+                "candidate": recovery.candidate_path,
+                "rollback": None,
+                "policy": policy.mode,
+                "recovery_result": recovery,
+            }
+
+        if recovery.status != "recovery_ready":
+            return {
+                "status": (
+                    "blocked"
+                    if recovery.status == "healthy"
+                    else recovery.status
+                ),
+                "promoted": False,
+                "candidate": recovery.candidate_path,
+                "rollback": None,
+                "policy": policy.mode,
+                "recovery_result": recovery,
+                "limitations": [
+                    (
+                        "No recovery candidate is needed; automatic promotion "
+                        "was not performed."
+                        if recovery.status == "healthy"
+                        else "Automatic promotion requires a fully verified "
+                        "candidate."
+                    )
+                ],
+            }
+        if not recovery.verification_evidence:
+            return {
+                "status": "inconclusive",
+                "promoted": False,
+                "candidate": recovery.candidate_path,
+                "rollback": None,
+                "policy": policy.mode,
+                "recovery_result": recovery,
+                "limitations": ["Independent verification evidence is missing."],
+            }
+
+        replay = recovery.verification_evidence.get("replay")
+        if self._journal is not None \
+                and (not isinstance(replay, dict)
+                     or replay.get("complete") is not True):
+            return {
+                "status": "incomplete",
+                "promoted": False,
+                "candidate": recovery.candidate_path,
+                "rollback": None,
+                "policy": policy.mode,
+                "recovery_result": recovery,
+                "limitations": [
+                    "Post-checkpoint transaction replay did not complete."
+                ],
+            }
+
+        if self.is_open:
+            return {
+                "status": "blocked",
+                "promoted": False,
+                "candidate": recovery.candidate_path,
+                "rollback": None,
+                "policy": policy.mode,
+                "recovery_result": recovery,
+                "limitations": [
+                    "Close the managed connection before automatic promotion."
+                ],
+            }
+
+        recovery_result = {
+            "status": "passed",
+            "complete": True,
+            "candidate": recovery.candidate_path,
+            "replay": replay,
+            "verification": recovery.verification_evidence.get(
+                "verification"
+            ),
+        }
+        promotion = self.promote_recovered_candidate(
+            recovery.candidate_path,
+            full_integrity=policy.full_integrity,
+            check_foreign_keys=policy.check_foreign_keys,
+            rollback_directory=policy.rollback_directory,
+            preserve_damage=policy.preserve_damage,
+            recovery_result=recovery_result,
+        )
+        if promotion.get("promoted") is True:
+            self._record_recovery_state(
+                "promoted",
+                "Verified candidate promoted by the promote_verified policy.",
+                "automatic_promotion",
+                candidate_path=recovery.candidate_path,
+                selected_point=recovery.selected_point,
+                elapsed_data_loss_seconds=(
+                    recovery.elapsed_data_loss_seconds
+                ),
+                verification_evidence=recovery.verification_evidence,
+            )
+        return {
+            "status": promotion["status"],
+            "promoted": promotion["promoted"],
+            "candidate": recovery.candidate_path,
+            "rollback": promotion.get("rollback"),
+            "policy": policy.mode,
+            "recovery_result": self.recovery_result,
+            "promotion": promotion,
+        }
+
     def prepare_recovery_candidate(
         self,
         candidate: str | Path | None = None,
@@ -3264,9 +3474,11 @@ def open_database(
     recovery_points: RecoveryPointPolicy | None = None,
     health_policy: ManagedHealthPolicy | None = None,
     transaction_journal: str | Path | None = None,
+    recovery: RecoveryPolicy | None = None,
 ) -> ManagedSQLiteDatabase:
     return ManagedSQLiteDatabase(path, read_only=read_only,
                                  timeout_ms=timeout_ms,
                                  recovery_points=recovery_points,
                                  health_policy=health_policy,
-                                 transaction_journal=transaction_journal)
+                                 transaction_journal=transaction_journal,
+                                 recovery=recovery)
