@@ -98,8 +98,7 @@ print(storq._native.__file__)
 ```
 
 The extension path should end with a platform extension such as `.pyd` or
-`.so`. Building from source requires a C++20 toolchain and SQLite development
-files; see the [getting-started guide](docs/getting-started.md).
+`.so`.
 
 ## Learn more
 

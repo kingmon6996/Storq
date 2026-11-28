@@ -79,7 +79,7 @@ not equivalent to native subsystem implementations.
   report differences.
 - `report.visualize(chart_type, output=None, interactive=False)` delegates to
   `VisualizationEngine.render`. Visualization may need optional packages:
-  install `.[visualization]` from the repository root for matplotlib/plotly.
+  install `storq[visualization]` with pip for matplotlib/plotly.
   `OptionalDependencyError` signals a missing visualization dependency. Install
   it with `python -m pip install "storq[visualization]"`.
 - `page_distribution(report)` is a visualization helper for page-distribution

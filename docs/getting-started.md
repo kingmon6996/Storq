@@ -25,66 +25,6 @@ wheel installation; no build tools are needed when pip can install a
 compatible prebuilt wheel. The release workflow publishes the `storq`
 distribution.
 
-## Build and install the package from a local checkout
-
-A source build needs Python development headers and a C++20 compiler. The
-Python build backend supplies CMake; for the direct CMake build below, install
-CMake 3.20 or newer. Storq also needs the SQLite development headers and
-library. On Windows, install Visual Studio Build Tools with the
-**Desktop development with C++** workload and install SQLite through vcpkg:
-
-```powershell
-git clone https://github.com/microsoft/vcpkg.git "$env:USERPROFILE\vcpkg"
-$env:VCPKG_ROOT = "$env:USERPROFILE\vcpkg"
-& "$env:VCPKG_ROOT\bootstrap-vcpkg.bat" -disableMetrics
-& "$env:VCPKG_ROOT\vcpkg.exe" install sqlite3:x64-windows-static-md
-$env:CMAKE_PREFIX_PATH = "$env:VCPKG_ROOT\installed\x64-windows-static-md"
-```
-
-If vcpkg is already installed, set `VCPKG_ROOT` to that existing directory
-instead of cloning it again.
-
-On Linux or macOS, install the SQLite development package with the system
-package manager before building. From the repository root, create an isolated
-environment and build a wheel:
-
-```powershell
-py -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-python -m pip wheel . --no-deps --wheel-dir dist
-```
-
-Install the wheel produced for your Python version and platform:
-
-```powershell
-$wheel = Get-ChildItem .\dist\storq-*.whl | Select-Object -First 1
-python -m pip install --no-deps --force-reinstall $wheel.FullName
-```
-
-The wheel build compiles the C++ core and the `storq._native` extension. To
-build the native C++ library, examples, and tests directly instead:
-
-```powershell
-cmake -S . -B build -DSTORQ_BUILD_EXAMPLES=ON -DSTORQ_BUILD_TESTS=ON
-cmake --build build --config Release
-ctest --test-dir build -C Release --output-on-failure
-```
-
-If SQLite is installed outside the default CMake search paths, pass its
-package prefix, for example:
-
-```powershell
-cmake -S . -B build -DCMAKE_PREFIX_PATH="$env:CMAKE_PREFIX_PATH" `
-  -DSTORQ_BUILD_EXAMPLES=ON -DSTORQ_BUILD_TESTS=ON
-```
-
-These are separate build modes: the CMake-only build does not install the
-Python package. The Python wheel build disables the C++ example and test
-targets by default. When using MSVC, keep MSYS2/UCRT compiler and include
-paths out of the build environment; mixing those headers with MSVC can make
-the native compilation fail.
-
 ## Verify the installation
 
 ```python

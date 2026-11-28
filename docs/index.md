@@ -10,8 +10,7 @@ functionality.
 
 - [Project purpose and capabilities](project-purpose.md): what Storq is for,
   what it does, and what it does not do.
-- [Installation and first use](getting-started.md): install from pip or build
-  and install the package from a local checkout.
+- [Installation and first use](getting-started.md): install with pip.
 - [Runnable Python examples](../example/README.md): separate scripts for the
   supported Python API areas.
 - [Python API reference](python-api.md): imported names and example code for
@@ -45,6 +44,6 @@ verification, or forensics as Python calls.
 Some Python workflow and testing helpers are orchestration scaffolding for
 features that are not available through the installed SDK yet.
 
-The getting-started guide includes install and local build commands. Each API
+The getting-started guide includes install and verification steps. Each API
 guide includes example code for its implemented entry points and notes where
 an API is only a placeholder or has limited Python bindings.
