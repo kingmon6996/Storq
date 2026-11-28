@@ -9,6 +9,18 @@ caller-provided operations.
 Storq is a developer and testing tool. It is not a database server, SQL engine,
 command-line utility, or general-purpose database repair tool.
 
+## Problems it solves
+
+- **"Is this SQLite file healthy?"** — `inspect_format()` reads the file header and page structure without opening a connection or modifying anything, so you can safely triage a suspect database before touching it.
+- **"Did something silently corrupt my database?"** — the managed connection tracks `is_healthy`, wraps writes in explicit transactions, and surfaces uncertain outcomes (I/O errors, failed commits) rather than swallowing them.
+- **"My app crashed mid-write — what state is the database in?"** — the optional transaction journal records every managed write before SQLite executes it, so committed transactions can be replayed onto a restored backup candidate.
+- **"I need a verified backup I can trust."** — `create_recovery_point()` takes an online backup via SQLite's native API, verifies it with `quick_check` or `integrity_check`, and publishes a signed JSON manifest only after it passes.
+- **"I want to test fault tolerance without risking real data."** — `run_fault_scenario()` copies your database into an isolated evidence workspace, injects a deterministic truncation, corruption, or interruption, then captures diagnosis and hashes — your original is never touched.
+- **"How do I reproduce a storage failure reliably?"** — every fault scenario is seeded and deterministic; `run_recovery_certification()` runs multiple scenarios and exports an aggregate report with stable scenario identities.
+- **"I need to measure how fast my database callback actually is."** — the `Benchmark` runner measures a caller-supplied Python function, tracks per-iteration latencies, and computes p50/p95/p99 and throughput without generating any SQL itself.
+- **"I want to compare results across runs."** — `ReportHistory` and `compare_reports()` store and diff report snapshots; `BenchmarkHistory` and `compare_benchmarks()` do the same for benchmark results, with regression detection built in.
+- **"How do I generate realistic workloads for my test harness?"** — `TransactionGenerator` produces configurable, seeded operation and transaction descriptions (uniform, sequential, hot, or Zipfian key distributions) that your harness can replay however it likes.
+
 ## What Storq does
 
 - **Inspect SQLite files:** read basic format and header information without
