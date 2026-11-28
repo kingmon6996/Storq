@@ -13,7 +13,6 @@
 #include <optional>
 #include <random>
 #include <set>
-#include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -296,8 +295,8 @@ private:
     std::shared_ptr<FaultHistory> history_;
     bool destructive_authorized_{false};
     mutable std::mutex delay_mutex_;
-    std::condition_variable_any delay_condition_;
-    std::stop_source delay_stop_source_;
+    std::condition_variable delay_condition_;
+    std::uint64_t delay_epoch_{0};
 };
 
 class FaultManager {

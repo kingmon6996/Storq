@@ -677,11 +677,10 @@ Result<void> FaultInjectedBackend::wait_for_delay(
     if (duration.count() == 0) return {};
     const auto started = std::chrono::steady_clock::now();
     std::unique_lock lock(delay_mutex_);
-    const auto stop_token = delay_stop_source_.get_token();
-    delay_condition_.wait_for(lock, stop_token, duration, [] {
-        return false;
+    const auto epoch = delay_epoch_;
+    cancelled = delay_condition_.wait_for(lock, duration, [this, epoch] {
+        return delay_epoch_ != epoch;
     });
-    cancelled = stop_token.stop_requested();
     execution.actual_delay = std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now() - started);
     return {};
@@ -1259,8 +1258,7 @@ StorageAccess FaultInjectedBackend::access() const noexcept {
 void FaultInjectedBackend::cancel_delays() noexcept {
     {
         std::lock_guard lock(delay_mutex_);
-        delay_stop_source_.request_stop();
-        delay_stop_source_ = std::stop_source{};
+        ++delay_epoch_;
     }
     delay_condition_.notify_all();
 }

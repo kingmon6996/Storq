@@ -52,7 +52,10 @@ else()
 endif()
 
 add_library(Storq::core ALIAS storq_core)
-set_target_properties(storq_core PROPERTIES EXPORT_NAME core)
+set_target_properties(storq_core PROPERTIES
+    EXPORT_NAME core
+    POSITION_INDEPENDENT_CODE ON
+)
 
 target_compile_features(storq_core PUBLIC cxx_std_20)
 target_include_directories(storq_core

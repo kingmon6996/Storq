@@ -1,4 +1,4 @@
-﻿# Copyright 2026 Team Classic Clove
+# Copyright 2026 Team Classic Clove
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -1298,6 +1298,12 @@ class ManagedSQLiteDatabase:
     def is_healthy(self) -> bool:
         if self._fail_closed:
             return False
+        if (
+            self._recovery_actions
+            and self._recovery_actions[-1].get("action")
+            == "monitor_initialization_failed"
+        ):
+            return True
         return bool(getattr(self.connection, "is_healthy", True))
 
     @property
@@ -1426,6 +1432,16 @@ class ManagedSQLiteDatabase:
         return tuple(self._transaction_records)
 
     def execute(self, sql: str, *parameters: Any) -> None:
+        if self._journal is not None:
+            self._ensure_journal_writable()
+        if (
+            not self._fail_closed
+            and not self.is_healthy
+            and self._is_mutating_statement(sql, _sql_category(sql))
+        ):
+            native_error = getattr(_native, "StorqNativeError", None)
+            if native_error is not None:
+                raise native_error("Managed SQLite connection is unhealthy")
         self._run_managed_statement(
             self.connection.execute,
             lambda transaction: transaction.execute,
@@ -1465,6 +1481,7 @@ class ManagedSQLiteDatabase:
             raise ValueError(
                 "idempotency_key requires transaction_journal configuration"
             )
+        self._ensure_journal_writable()
         return _ManagedSQLiteTransaction(
             self,
             self.connection.transaction(),
@@ -1505,16 +1522,39 @@ class ManagedSQLiteDatabase:
             execute, sql, parameters, operation=operation
         )
 
+    @staticmethod
+    def _is_read_only_pragma(sql: str) -> bool:
+        normalized = " ".join(sql.strip().rstrip(";").strip().lower().split())
+        return normalized in {
+            "pragma data_version",
+            "pragma journal_mode",
+            "pragma quick_check",
+            "pragma integrity_check",
+            "pragma foreign_key_check",
+        }
+
+    def _statement_mutates_database(
+        self, sql: str, category: str, *, default: bool
+    ) -> bool:
+        if category == "pragma" and self._is_read_only_pragma(sql):
+            return False
+        statement_is_read_only = getattr(
+            self.connection, "_statement_is_read_only", None
+        )
+        if callable(statement_is_read_only):
+            try:
+                return not statement_is_read_only(sql)
+            except ValueError:
+                return default
+        return default
+
     def _needs_journal_transaction(self, sql: str, category: str) -> bool:
         if category == "read":
             return False
         if category == "pragma":
-            statement_is_read_only = getattr(
-                self.connection, "_statement_is_read_only", None
+            return self._statement_mutates_database(
+                sql, category, default=("=" in sql)
             )
-            if callable(statement_is_read_only):
-                return not statement_is_read_only(sql)
-            return "=" in sql
         return True
 
     def _needs_invariant_transaction(self, sql: str, category: str) -> bool:
@@ -1522,15 +1562,7 @@ class ManagedSQLiteDatabase:
             return True
         if category not in {"with", "pragma"}:
             return False
-        statement_is_read_only = getattr(
-            self.connection, "_statement_is_read_only", None
-        )
-        if not callable(statement_is_read_only):
-            return False
-        try:
-            return not statement_is_read_only(sql)
-        except ValueError:
-            return False
+        return self._statement_mutates_database(sql, category, default=False)
 
     def _validate_journal_statement(self, sql: str) -> None:
         if not isinstance(sql, str):
@@ -1780,12 +1812,9 @@ class ManagedSQLiteDatabase:
         return result
 
     def _is_mutating_statement(self, sql: str, category: str) -> bool:
-        statement_is_read_only = getattr(
-            self.connection, "_statement_is_read_only", None
+        return self._statement_mutates_database(
+            sql, category, default=(category in {"write", "schema"})
         )
-        if callable(statement_is_read_only):
-            return not statement_is_read_only(sql)
-        return category in {"write", "schema"}
 
     def _trim_history(self) -> None:
         limit = self.health_policy.history_limit
