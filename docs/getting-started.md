@@ -1,6 +1,6 @@
 # Install and Use Storq
 
-Source repository: <https://github.com/PRAVANJAN1/storq-low>
+Source repository: <https://github.com/kingmon6996/Storq>
 
 Storq is used through its Python SDK. Install the published Python distribution
 with pip; the C++ implementation is included internally in supported wheels
@@ -8,21 +8,21 @@ and is not a separate user API.
 
 ## Install
 
-Install the `storq-test` distribution; import it as `storq`:
+Install the `storq` distribution:
 
 ```shell
-python -m pip install storq-test
+python -m pip install storq
 ```
 
 For visualization and PDF export support, install the optional dependencies:
 
 ```shell
-python -m pip install "storq-test[full-reporting]"
+python -m pip install "storq[full-reporting]"
 ```
 
 Wheels are built for CPython 3.10–3.14 on Linux, Windows, and macOS. Prefer a
 wheel installation; no build tools are needed when pip can install a
-compatible prebuilt wheel. The release workflow publishes the `storq-test`
+compatible prebuilt wheel. The release workflow publishes the `storq`
 distribution.
 
 ## Build and install the package from a local checkout
@@ -58,7 +58,7 @@ python -m pip wheel . --no-deps --wheel-dir dist
 Install the wheel produced for your Python version and platform:
 
 ```powershell
-$wheel = Get-ChildItem .\dist\storq-test-*.whl | Select-Object -First 1
+$wheel = Get-ChildItem .\dist\storq-*.whl | Select-Object -First 1
 python -m pip install --no-deps --force-reinstall $wheel.FullName
 ```
 

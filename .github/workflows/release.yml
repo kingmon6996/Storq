@@ -97,7 +97,7 @@ jobs:
       - name: Upload wheel artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: storq-test-wheels-${{ matrix.os }}-${{ matrix.arch }}
+          name: storq-wheels-${{ matrix.os }}-${{ matrix.arch }}
           path: wheelhouse/*.whl
           if-no-files-found: error
 
@@ -124,18 +124,18 @@ jobs:
       - name: Upload source distribution
         uses: actions/upload-artifact@v4
         with:
-          name: storq-test-sdist
+          name: storq-sdist
           path: dist/*.tar.gz
           if-no-files-found: error
 
   publish:
-    name: Publish storq-test to PyPI and GitHub Releases
+    name: Publish storq to PyPI and GitHub Releases
     if: github.event_name == 'release' && github.event.action == 'published'
     needs: [build-wheels, build-sdist]
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://pypi.org/project/storq-test/
+      url: https://pypi.org/project/storq/
     permissions:
       contents: write
       id-token: write
@@ -144,7 +144,7 @@ jobs:
       - name: Download release distributions
         uses: actions/download-artifact@v4
         with:
-          pattern: storq-test-*
+          pattern: storq-*
           path: dist
           merge-multiple: true
 

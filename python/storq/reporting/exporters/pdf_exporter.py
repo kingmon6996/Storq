@@ -28,7 +28,7 @@ class PDFExporter(ReportExporter):
             from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
         except ImportError as error:
             raise ImportError(
-                "PDF export requires the optional reportlab dependency; install storq-test[full-reporting]"
+                "PDF export requires the optional reportlab dependency; install storq[full-reporting]"
             ) from error
         pagesize = letter if getattr(report.metadata, "page_size", "A4").lower() == "letter" else A4
         styles = getSampleStyleSheet()

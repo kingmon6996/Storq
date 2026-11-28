@@ -3,7 +3,7 @@ requires = ["scikit-build-core>=0.10", "pybind11>=2.13.6"]
 build-backend = "scikit_build_core.build"
 
 [project]
-name = "storq-test"
+name = "storq"
 version = "0.1.0"
 description = "Python SDK for Storq database reliability tooling"
 readme = "README.md"
@@ -30,10 +30,10 @@ reports = ["reportlab>=4.0"]
 full-reporting = ["matplotlib>=3.8", "plotly>=5.18", "reportlab>=4.0"]
 
 [project.urls]
-Homepage = "https://github.com/PRAVANJAN1/storq-low"
-Repository = "https://github.com/PRAVANJAN1/storq-low"
-Documentation = "https://github.com/PRAVANJAN1/storq-low/tree/main/docs"
-Issues = "https://github.com/PRAVANJAN1/storq-low/issues"
+Homepage = "https://github.com/kingmon6996/Storq"
+Repository = "https://github.com/kingmon6996/Storq"
+Documentation = "https://github.com/kingmon6996/Storq/tree/main/docs"
+Issues = "https://github.com/kingmon6996/Storq/issues"
 
 [tool.scikit-build]
 cmake.source-dir = "."

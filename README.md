@@ -13,24 +13,24 @@ reliability workflows and analyses are not exposed or implemented in Python;
 see the [limitations](docs/safety-and-limitations.md).
 
 Source code, releases, and issue tracking:
-<https://github.com/PRAVANJAN1/storq-low>
+<https://github.com/kingmon6996/Storq>
 
 ## Install
 
-Install the `storq-test` distribution; the Python import name is `storq`:
+Install the `storq` distribution:
 
 ```shell
-python -m pip install storq-test
+python -m pip install storq
 ```
 
 For optional visualization and PDF-report dependencies:
 
 ```shell
-python -m pip install "storq-test[full-reporting]"
+python -m pip install "storq[full-reporting]"
 ```
 
 Prebuilt wheels are built for CPython 3.10–3.14 on Linux, Windows, and macOS.
-The release workflow targets the PyPI project `storq-test`.
+The release workflow targets the PyPI project `storq`.
 
 ## Quick start
 

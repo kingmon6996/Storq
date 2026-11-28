@@ -29,7 +29,7 @@ class VisualizationEngine:
                 import plotly.graph_objects as go
             except ImportError as error:
                 raise OptionalDependencyError(
-                    "Plotly charts require storq-test[visualization]"
+                    "Plotly charts require storq[visualization]"
                 ) from error
             figure = go.Figure(data=[go.Bar(x=labels, y=list(values.values()))])
             figure.update_layout(title=chart_type.replace("_", " ").title())
@@ -40,7 +40,7 @@ class VisualizationEngine:
             import matplotlib.pyplot as plt
         except ImportError as error:
             raise OptionalDependencyError(
-                "Static charts require matplotlib; install storq-test[visualization]"
+                "Static charts require matplotlib; install storq[visualization]"
             ) from error
         figure, axis = plt.subplots(figsize=(10, 6))
         axis.bar(labels, list(values.values()))

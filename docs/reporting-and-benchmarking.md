@@ -81,7 +81,7 @@ not equivalent to native subsystem implementations.
   `VisualizationEngine.render`. Visualization may need optional packages:
   install `.[visualization]` from the repository root for matplotlib/plotly.
   `OptionalDependencyError` signals a missing visualization dependency. Install
-  it with `python -m pip install "storq-test[visualization]"`.
+  it with `python -m pip install "storq[visualization]"`.
 - `page_distribution(report)` is a visualization helper for page-distribution
   data; it is not a storage analyzer.
 
