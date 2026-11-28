@@ -820,12 +820,13 @@ Result<std::vector<std::uint64_t>> FaultInjectedBackend::corrupt_write(
                 target_start = 24;
                 target_length = 8;
             } else {
-                const auto frame_size = 24ULL + wal_header.page_size;
+                const std::uint64_t frame_size = std::uint64_t{24} + wal_header.page_size;
                 if (frame_number - 1 >
-                    (std::numeric_limits<std::uint64_t>::max() - 32ULL) / frame_size) {
+                    (std::numeric_limits<std::uint64_t>::max() - std::uint64_t{32}) / frame_size) {
                     return fault_error(ErrorCode::InvalidArgument, "WAL frame offset overflow.");
                 }
-                const auto frame_offset = 32ULL + (frame_number - 1) * frame_size;
+                const std::uint64_t frame_offset =
+                    std::uint64_t{32} + (frame_number - 1) * frame_size;
                 if (frame_size > file_size.value() - std::min(file_size.value(), frame_offset)) {
                     return fault_error(ErrorCode::InvalidArgument,
                                        "WAL checksum target is not a complete frame.");
@@ -838,12 +839,13 @@ Result<std::vector<std::uint64_t>> FaultInjectedBackend::corrupt_write(
                 return fault_error(ErrorCode::InvalidArgument,
                                    "WAL record corruption frame numbers start at one.");
             }
-            const auto frame_size = 24ULL + wal_header.page_size;
+            const std::uint64_t frame_size = std::uint64_t{24} + wal_header.page_size;
             if (frame_number - 1 >
-                (std::numeric_limits<std::uint64_t>::max() - 32ULL) / frame_size) {
+                (std::numeric_limits<std::uint64_t>::max() - std::uint64_t{32}) / frame_size) {
                 return fault_error(ErrorCode::InvalidArgument, "WAL frame offset overflow.");
             }
-            const auto frame_offset = 32ULL + (frame_number - 1) * frame_size;
+            const std::uint64_t frame_offset =
+                std::uint64_t{32} + (frame_number - 1) * frame_size;
             if (frame_offset > file_size.value() ||
                 frame_size > file_size.value() - frame_offset) {
                 return fault_error(ErrorCode::InvalidArgument,
