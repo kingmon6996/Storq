@@ -573,3 +573,15 @@ journal proves that every later acknowledged replay-safe transaction was
 replayed exactly once. If a journal record is missing, corrupt, ambiguous, or
 non-replayable, Storq must report incomplete recovery and require manual
 resolution instead of claiming that all changes were recovered.
+
+Acceptance status:
+
+- The recovery acceptance subset currently passes 14 focused tests.
+- Source preservation, replay restart, candidate/sidecar verification,
+  explicit promotion guards, fault reproducibility, and independent evidence
+  reports are covered.
+- Full acceptance is not complete until 8 native-backed tests for health,
+  named recovery points, and automatic checkpoint policies run against a
+  rebuilt Storq native extension.
+- No physical power-loss certification or guarantee is claimed; this remains
+  a disposable-scenario certification boundary.
