@@ -1,68 +1,69 @@
 # Storq
 
-Storq is a Python SDK for inspecting supported database formats and
-experimenting with storage reliability. Install it with pip and use it from
-Python as `import storq`. C++ is used internally to build the native extension
-included in supported wheels; users interact with Storq through the Python SDK.
+Storq is a Python SDK with a compiled C++ extension for database-format
+inspection and storage-reliability experiments. It gives Python applications
+access to a small set of native inspection and experimental storage APIs, plus
+Python tools for preparing workloads, organizing results, and measuring
+caller-provided operations.
 
-Storq is a developer tool, not a database server or a general-purpose repair
-utility. Its current Python API provides read-only SQLite format inspection,
-experimental Storq-format file and record operations, workload generation,
-workflow orchestration, reports, and callback-based benchmarks. Some
-reliability workflows and analyses are not exposed or implemented in Python;
-see the [limitations](docs/safety-and-limitations.md).
+Storq is a developer and testing tool. It is not a database server, SQL engine,
+command-line utility, or general-purpose database repair tool.
 
-Source code, releases, and issue tracking:
-<https://github.com/kingmon6996/Storq>
+## What Storq does
+
+- **Inspect SQLite files:** read basic format and header information without
+  changing the file.
+- **Experiment with the Storq format:** create and inspect an experimental
+  Storq-format file, then use `RecordManager` to perform basic record
+  operations.
+- **Prepare workloads:** generate transaction and operation descriptions for
+  a test harness. Workload generation does not execute SQL or modify a
+  database.
+- **Organize and measure results:** build and export reports, compare and keep
+  report history, and benchmark a Python callback supplied by your
+  application.
+
+The Python API intentionally exposes only part of the underlying C++ project.
+Advanced page/WAL analysis, fault injection, crash simulation, recovery
+verification, and forensics are not currently available through the Python
+SDK. See [current limitations](docs/safety-and-limitations.md) for details.
+
+## How it works
+
+Install the `storq` distribution and import it as `storq`. Supported wheels
+include the compiled `storq._native` extension, which connects the Python API
+to the native C++ implementation. SQLite format inspection uses that native
+code to read and report supported format metadata. Other helpers run in
+Python: for example, the workload generator describes operations, while the
+benchmark runner invokes the callback you provide and records its results.
+
+Storq-format files are separate from SQLite files. Their create and record
+APIs are experimental and do not provide full transaction rollback or
+production database guarantees. Use disposable files and keep verified
+backups for experiments.
 
 ## Install
-
-Install the `storq` distribution:
 
 ```shell
 python -m pip install storq
 ```
 
-For optional visualization and PDF-report dependencies:
-
-```shell
-python -m pip install "storq[full-reporting]"
-```
-
-Prebuilt wheels are built for CPython 3.10–3.14 on Linux, Windows, and macOS.
-The release workflow targets the PyPI project `storq`.
-
-## Quick start
+## Quick start: inspect a SQLite file
 
 ```python
 import storq
 
 result = storq.inspect_format("sample.sqlite")
-print(result.format, result.page_size, result.page_count)
-print(result.header_valid, result.structure_valid)
+print("Format:", result.format)
+print("Page size/count:", result.page_size, result.page_count)
+print("Header/structure valid:", result.header_valid, result.structure_valid)
 ```
 
-Run the repository-wide implemented-API smoke test from the repository root:
+This reports basic format observations; it does not validate every SQL
+record or index, repair the database, or guarantee that the file is logically
+consistent.
 
-```shell
-python test.py
-```
-
-Check that the compiled extension is available when using native APIs:
-
-```python
-import storq
-import storq._native
-
-print(storq._native.__file__)
-```
-
-The native module path should point to a platform extension such as `.pyd` or
-`.so`, not a Python fallback.
-
-## Create and use a Storq file
-
-The Storq format is experimental and is not a production database:
+## Create and use an experimental Storq file
 
 ```python
 import storq
@@ -79,14 +80,35 @@ finally:
     records.close()
 ```
 
-Corrupt-file checks currently detect certain integrity failures; recovery in
-the example and tests uses a verified backup rather than reconstructing
-damaged data.
+Only use disposable files for experiments. These record operations are not a
+replacement for a production database, and Storq does not currently rebuild
+corrupted data.
 
-## Documentation
+## Requirements and native extension
 
-See the [documentation index](docs/index.md) for installation, Python API
-reference, workflows and testing, reporting and benchmarking, and safety
-limitations. Runnable scripts for the supported Python API are in
-[example/](example/README.md). All user-facing examples are for the
-pip-installed Python SDK. The proposed work for adding recovery and repair
+Prebuilt wheels are available for supported CPython 3.10–3.14 environments on
+Linux, Windows, and macOS. Most native APIs require the compiled extension.
+You can check that it is installed with:
+
+```python
+import storq
+import storq._native
+
+print(storq._native.__file__)
+```
+
+The extension path should end with a platform extension such as `.pyd` or
+`.so`. Building from source requires a C++20 toolchain and SQLite development
+files; see the [getting-started guide](docs/getting-started.md).
+
+## Learn more
+
+- [Project purpose and capabilities](docs/project-purpose.md)
+- [Python API reference](docs/python-api.md)
+- [Workflows and testing](docs/workflows-and-testing.md)
+- [Reporting and benchmarking](docs/reporting-and-benchmarking.md)
+- [Safety and limitations](docs/safety-and-limitations.md)
+- [Runnable Python examples](example/README.md)
+
+Source code, releases, and issue tracking:
+<https://github.com/kingmon6996/Storq>
